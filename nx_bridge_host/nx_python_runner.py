@@ -183,7 +183,8 @@ def nxmcp_run_entry(arg_or_args):
 
         params = req.get("params") or {}
         action_table = {
-            "session_state": lambda: nxp.get_session_state(session, uf),
+            "session_state": lambda: nxp.get_session_state(session, uf, **params),
+            "query_assembly": lambda: nxp.query_assembly(session, uf, **params),
             "inspect_geometry": lambda: nxp.inspect_geometry(session, uf, **params),
             "capture_view": lambda: nxp.capture_view(session, uf, **params),
             "set_fine_display": lambda: nxp.set_fine_display(session, **params),

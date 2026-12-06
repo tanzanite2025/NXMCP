@@ -212,114 +212,471 @@ def _serialize_component(comp, max_depth=8, depth=0):
     return node
 
 
-def get_session_state(session, uf):
-    """Return active NX session parts, IsModified dirty flags, expressions, and assembly tree."""
+def _assembly_quick_stats(root_comp, max_visit=10000):
+    """Lightweight assembly traversal returning total component count, depth, and level-1 direct children without dumping full tree."""
+    if root_comp is None:
+        return None
+    direct_children = []
+    for ch in root_comp.GetChildren():
+        proto = ch.Prototype.OwningPart
+        direct_children.append({
+            "name": ch.Name,
+            "display_name": ch.DisplayName,
+            "leaf": proto.Leaf,
+            "suppressed": bool(ch.IsSuppressed),
+            "is_fully_loaded": bool(getattr(proto, "IsFullyLoaded", True)),
+            "child_count": len(list(ch.GetChildren())),
+        })
+    total_nodes = 0
+    max_depth_seen = 0
+    stack = [(root_comp, 0)]
+    truncated_walk = False
+    while stack:
+        cur, d = stack.pop()
+        if total_nodes >= max_visit:
+            truncated_walk = True
+            break
+        total_nodes += 1
+        if d > max_depth_seen:
+            max_depth_seen = d
+        for ch in cur.GetChildren():
+            stack.append((ch, d + 1))
+    return {
+        "root_name": root_comp.Name,
+        "root_leaf": root_comp.Prototype.OwningPart.Leaf,
+        "total_component_nodes": total_nodes,
+        "max_depth_seen": max_depth_seen,
+        "walk_truncated": truncated_walk,
+        "direct_children_count": len(direct_children),
+        "direct_children": direct_children,
+    }
+
+
+def get_session_state(
+    session,
+    uf,
+    summary_only=True,
+    tree_depth=1,
+    expr_filter=None,
+    expr_limit=80,
+    parts_limit=100,
+):
+    """Return L0 lightweight NX session summary (always full IsModified list), filtered expressions, and optional shallow tree."""
     _require_nx()
     work = session.Parts.Work
     disp = session.Parts.Display
-    parts_info = []
-    for p in session.Parts:
+    all_parts = list(session.Parts)
+
+    modified_parts = []
+    prioritized_parts = []
+    other_parts = []
+    partially_loaded_count = 0
+
+    for p in all_parts:
         full_path = ""
         try:
             full_path = p.FullPath
         except Exception:
             pass
-        parts_info.append({
+        is_work = work is not None and p.Tag == work.Tag
+        is_disp = disp is not None and p.Tag == disp.Tag
+        is_mod = bool(getattr(p, "IsModified", False))
+        is_loaded = bool(getattr(p, "IsFullyLoaded", True))
+        if not is_loaded:
+            partially_loaded_count += 1
+
+        include_body_cnt = is_loaded and (not summary_only or is_work or is_disp or is_mod)
+        entry = {
             "leaf": p.Leaf,
             "full_path": full_path,
-            "is_work": work is not None and p.Tag == work.Tag,
-            "is_display": disp is not None and p.Tag == disp.Tag,
-            "is_modified": bool(getattr(p, "IsModified", False)),
-            "body_count": len(list(p.Bodies)),
-        })
+            "is_work": is_work,
+            "is_display": is_disp,
+            "is_modified": is_mod,
+            "is_fully_loaded": is_loaded,
+            "body_count": len(list(p.Bodies)) if include_body_cnt else None,
+        }
+        if is_mod:
+            modified_parts.append({"leaf": p.Leaf, "full_path": full_path, "is_work": is_work})
+        if is_mod or is_work or is_disp:
+            prioritized_parts.append(entry)
+        else:
+            other_parts.append(entry)
 
-    expressions = []
-    assembly_tree = None
+    p_lim = max(1, int(parts_limit))
+    ordered_parts = prioritized_parts + other_parts
+    loaded_parts_out = ordered_parts[:p_lim]
+    loaded_parts_truncated = len(ordered_parts) > len(loaded_parts_out)
+
+    all_expressions = []
     if work is not None:
         for expr in work.Expressions:
-            val = None
             try:
                 val = float(expr.Value)
             except Exception:
                 val = expr.RightHandSide
-            expressions.append({
+            all_expressions.append({
                 "name": expr.Name,
                 "rhs": expr.RightHandSide,
                 "value": val,
             })
-        root = work.ComponentAssembly.RootComponent
-        if root is not None:
-            assembly_tree = _serialize_component(root)
+
+    if expr_filter:
+        needle = str(expr_filter).strip().lower()
+        matched_exprs = [
+            e for e in all_expressions
+            if needle in e["name"].lower() or needle in str(e["rhs"]).lower()
+        ]
+    else:
+        matched_exprs = all_expressions
+
+    e_lim = max(1, int(expr_limit))
+    expr_out = matched_exprs[:e_lim]
+    expr_truncated = len(matched_exprs) > len(expr_out)
+
+    root_for_overview = None
+    if disp is not None and disp.ComponentAssembly.RootComponent is not None:
+        root_for_overview = disp.ComponentAssembly.RootComponent
+    elif work is not None and work.ComponentAssembly.RootComponent is not None:
+        root_for_overview = work.ComponentAssembly.RootComponent
+
+    assembly_overview = _assembly_quick_stats(root_for_overview) if root_for_overview is not None else None
+    assembly_tree = None
+    if not summary_only and root_for_overview is not None:
+        assembly_tree = _serialize_component(root_for_overview, max_depth=max(0, int(tree_depth)))
 
     return {
         "ugii_base_dir": session.GetEnvironmentVariableValue("UGII_BASE_DIR"),
         "ugii_lang": session.GetEnvironmentVariableValue("UGII_LANG"),
+        "summary_only": bool(summary_only),
         "work_part": work.Leaf if work is not None else None,
         "display_part": disp.Leaf if disp is not None else None,
-        "loaded_parts": parts_info,
-        "work_expression_count": len(expressions),
-        "work_expressions": expressions[:120],
+        "loaded_part_count": len(all_parts),
+        "partially_loaded_part_count": partially_loaded_count,
+        "modified_parts_count": len(modified_parts),
+        "modified_parts": modified_parts,
+        "loaded_parts_truncated": loaded_parts_truncated,
+        "loaded_parts": loaded_parts_out,
+        "work_expression_total": len(all_expressions),
+        "work_expression_matched_count": len(matched_exprs),
+        "work_expressions_truncated": expr_truncated,
+        "work_expressions": expr_out,
+        "assembly_overview": assembly_overview,
         "assembly_tree": assembly_tree,
     }
 
 
-def _find_component(root_comp, target_name):
-    if root_comp is None:
-        return None
-    if root_comp.Name == target_name:
-        return root_comp
-    for ch in root_comp.GetChildren():
-        found = _find_component(ch, target_name)
-        if found is not None:
-            return found
-    return None
-
-
-def _get_target_bodies(session, component_name=None, part_leaf=None):
+def _get_assembly_root(session):
+    """Resolve assembly root from DisplayPart first (so child WorkPart edits still see full tree), falling back to WorkPart."""
+    disp = session.Parts.Display
     work = session.Parts.Work
-    if work is None:
-        raise RuntimeError("[CRITICAL] No active WorkPart in NX session.")
-    if component_name:
-        root = work.ComponentAssembly.RootComponent
-        comp = _find_component(root, component_name)
-        if comp is None:
-            raise ValueError(f"[CRITICAL] Component not found in WorkPart assembly: {component_name}")
+    if disp is not None and disp.ComponentAssembly.RootComponent is not None:
+        return disp.ComponentAssembly.RootComponent, disp
+    if work is not None and work.ComponentAssembly.RootComponent is not None:
+        return work.ComponentAssembly.RootComponent, work
+    return None, (disp or work)
+
+
+def _walk_occurrences(start_comp, start_path=None, start_parent="", max_depth=16):
+    """Depth-first walk generating unique occurrence_path strings (disambiguating duplicate sibling names with #1/#2)."""
+    if start_comp is None:
+        return []
+    root_path = start_path if start_path is not None else start_comp.Name
+    results = [(start_comp, root_path, 0, start_parent)]
+    stack = [(start_comp, root_path, 0)]
+    while stack:
+        comp, cur_path, d = stack.pop()
+        if d >= max_depth:
+            continue
+        children = list(comp.GetChildren())
+        name_counts = Counter(ch.Name for ch in children)
+        seen_counts = Counter()
+        child_items = []
+        for ch in children:
+            nm = ch.Name
+            seen_counts[nm] += 1
+            seg = f"{nm}#{seen_counts[nm]}" if name_counts[nm] > 1 else nm
+            cpath = f"{cur_path}/{seg}" if cur_path else seg
+            child_items.append((ch, cpath, d + 1, cur_path))
+        results.extend(child_items)
+        for ch, cpath, cd, _ in reversed(child_items):
+            stack.append((ch, cpath, cd))
+    return results
+
+
+def _component_own_body_items(comp):
+    """Return [(body_or_occ_obj, tag)] for direct solid/sheet bodies owned by comp.Prototype.OwningPart."""
+    proto = comp.Prototype.OwningPart
+    items = []
+    for b in proto.Bodies:
+        occ = comp.FindOccurrence(b)
+        obj = occ if occ is not None else b
+        items.append((obj, obj.Tag))
+    return items, proto
+
+
+def _component_union_bbox(uf, comp):
+    """Compute world AABB [xmin, ymin, zmin, xmax, ymax, zmax] over a component's bodies and loaded descendants."""
+    mins = [float("inf"), float("inf"), float("inf")]
+    maxs = [float("-inf"), float("-inf"), float("-inf")]
+    stack = [comp]
+    found_any = False
+    while stack:
+        cur = stack.pop()
+        proto = cur.Prototype.OwningPart
+        if bool(getattr(proto, "IsFullyLoaded", True)):
+            for b in proto.Bodies:
+                occ = cur.FindOccurrence(b)
+                tag = occ.Tag if occ is not None else b.Tag
+                bb = uf.ModlGeneral.AskBoundingBox(tag)
+                found_any = True
+                for i in range(3):
+                    if bb[i] < mins[i]:
+                        mins[i] = float(bb[i])
+                    if bb[i + 3] > maxs[i]:
+                        maxs[i] = float(bb[i + 3])
+        for ch in cur.GetChildren():
+            stack.append(ch)
+    if not found_any:
+        return None
+    return [round(mins[0], 4), round(mins[1], 4), round(mins[2], 4), round(maxs[0], 4), round(maxs[1], 4), round(maxs[2], 4)]
+
+
+def _boxes_intersect(a, b):
+    return not (
+        a[3] < b[0] or a[0] > b[3]
+        or a[4] < b[1] or a[1] > b[4]
+        or a[5] < b[2] or a[2] > b[5]
+    )
+
+
+def query_assembly(
+    session,
+    uf,
+    parent_path=None,
+    depth=None,
+    keyword=None,
+    bbox_region=None,
+    include_bbox=False,
+    include_suppressed=True,
+    limit=60,
+):
+    """L1 assembly drill-down & search: expand 1 level by parent_path, match keyword, or filter by 3D bbox_region."""
+    _require_nx()
+    root_comp, owning = _get_assembly_root(session)
+    if root_comp is None:
+        raise RuntimeError(
+            f"[CRITICAL] Active session has no Assembly RootComponent (Display/Work={getattr(owning, 'Leaf', None)})."
+        )
+
+    all_nodes = _walk_occurrences(root_comp, max_depth=32)
+    start_node = all_nodes[0]
+    if parent_path:
+        target_p = str(parent_path).strip().lower()
+        found = [n for n in all_nodes if n[1].lower() == target_p]
+        if not found:
+            raise ValueError(f"[CRITICAL] parent_path not found in assembly tree: {parent_path}")
+        start_node = found[0]
+
+    search_depth = int(depth) if depth is not None else (16 if (keyword or bbox_region) and not parent_path else 1)
+    sub_nodes = _walk_occurrences(
+        start_node[0],
+        start_path=start_node[1],
+        start_parent=start_node[3],
+        max_depth=max(0, search_depth),
+    )
+    # Exclude the start node itself when drilling into children via parent_path or default L1 listing
+    candidates = sub_nodes[1:] if len(sub_nodes) > 1 or parent_path or not (keyword or bbox_region) else sub_nodes
+
+    region_box = None
+    if bbox_region:
+        if len(bbox_region) != 6:
+            raise ValueError("[CRITICAL] bbox_region must be [xmin, ymin, zmin, xmax, ymax, zmax]")
+        region_box = [float(x) for x in bbox_region]
+
+    kw = str(keyword).strip().lower() if keyword else None
+    matched = []
+    unloaded_skipped = 0
+
+    for comp, occ_path, rel_depth, p_path in candidates:
+        suppressed = bool(comp.IsSuppressed)
+        if not include_suppressed and suppressed:
+            continue
         proto = comp.Prototype.OwningPart
-        items = []
-        for b in proto.Bodies:
-            occ = comp.FindOccurrence(b)
-            obj = occ if occ is not None else b
-            items.append((obj, obj.Tag))
-        return comp.Name, items, proto
-    target_part = work
+        leaf = proto.Leaf
+        disp_name = comp.DisplayName
+        full_path = proto.FullPath
+        is_loaded = bool(getattr(proto, "IsFullyLoaded", True))
+
+        if kw:
+            haystack = f"{comp.Name} {disp_name} {leaf} {full_path} {occ_path}".lower()
+            if kw not in haystack:
+                continue
+
+        comp_bb = None
+        if region_box is not None:
+            if not is_loaded:
+                unloaded_skipped += 1
+                continue
+            if len(list(proto.Bodies)) == 0:
+                continue
+            comp_bb = _component_union_bbox(uf, comp)
+            if comp_bb is None or not _boxes_intersect(comp_bb, region_box):
+                continue
+        elif include_bbox and is_loaded:
+            comp_bb = _component_union_bbox(uf, comp)
+
+        pos, _ = comp.GetPosition()
+        item = {
+            "occurrence_path": occ_path,
+            "parent_path": p_path,
+            "name": comp.Name,
+            "display_name": disp_name,
+            "leaf": leaf,
+            "full_path": full_path,
+            "relative_depth": rel_depth,
+            "suppressed": suppressed,
+            "is_fully_loaded": is_loaded,
+            "child_count": len(list(comp.GetChildren())),
+            "position": [round(pos.X, 4), round(pos.Y, 4), round(pos.Z, 4)],
+        }
+        if comp_bb is not None:
+            item["bbox_min_max"] = comp_bb
+        matched.append(item)
+
+    lim = max(1, int(limit))
+    out_matches = matched[:lim]
+    return {
+        "assembly_root": root_comp.Name,
+        "query_start_path": start_node[1],
+        "search_depth": search_depth,
+        "total_matches": len(matched),
+        "returned_count": len(out_matches),
+        "truncated": len(matched) > len(out_matches),
+        "unloaded_skipped_count": unloaded_skipped,
+        "matches": out_matches,
+    }
+
+
+def _resolve_component_by_query(session, component_query):
+    """Resolve component by exact occurrence_path or Name across DisplayPart->WorkPart tree; report ambiguous duplicates."""
+    root_comp, owning = _get_assembly_root(session)
+    if root_comp is None:
+        raise RuntimeError(
+            f"[CRITICAL] Active session has no Assembly RootComponent (Display/Work={getattr(owning, 'Leaf', None)})."
+        )
+    all_nodes = _walk_occurrences(root_comp, max_depth=32)
+    q_low = str(component_query).strip().lower()
+
+    # 1. Exact occurrence_path match (e.g. 'SUB_NEAR/BOLT#2')
+    exact_path = [n for n in all_nodes if n[1].lower() == q_low]
+    if exact_path:
+        return exact_path[0][0], exact_path[0][1], []
+
+    # 2. Match by component Name (warn if duplicate names exist)
+    by_name = [n for n in all_nodes if n[0].Name.lower() == q_low]
+    if not by_name:
+        raise ValueError(f"[CRITICAL] Component or occurrence_path not found in assembly tree: {component_query}")
+    ambiguous = [n[1] for n in by_name] if len(by_name) > 1 else []
+    return by_name[0][0], by_name[0][1], ambiguous
+
+
+def _ensure_part_fully_loaded(part_obj, auto_load_fully=True):
+    """Ensure a single target part is fully loaded via LoadThisPartFully() without loading unrelated children."""
+    was_loaded = bool(getattr(part_obj, "IsFullyLoaded", True))
+    if was_loaded:
+        return False
+    if not auto_load_fully:
+        raise RuntimeError(
+            f"[CRITICAL] Target part '{part_obj.Leaf}' is only Partially Loaded in NX. "
+            "Pass auto_load_fully=True to load this single part on demand."
+        )
+    ls = part_obj.LoadThisPartFully()
+    if ls is not None and hasattr(ls, "Dispose"):
+        ls.Dispose()
+    if not bool(getattr(part_obj, "IsFullyLoaded", True)):
+        raise RuntimeError(f"[CRITICAL] Failed to fully load part '{part_obj.Leaf}' via LoadThisPartFully().")
+    return True
+
+
+def _get_target_bodies(session, component_name=None, part_leaf=None, auto_load_fully=True):
+    work = session.Parts.Work
+    disp = session.Parts.Display
+    if work is None and disp is None:
+        raise RuntimeError("[CRITICAL] No active WorkPart or DisplayPart in NX session.")
+    if component_name:
+        comp, occ_path, ambiguous = _resolve_component_by_query(session, component_name)
+        proto = comp.Prototype.OwningPart
+        loaded_on_demand = _ensure_part_fully_loaded(proto, auto_load_fully=auto_load_fully)
+        items, _ = _component_own_body_items(comp)
+        return occ_path, items, proto, ambiguous, loaded_on_demand
+
+    target_part = work or disp
     if part_leaf:
         matched = [p for p in session.Parts if p.Leaf.lower() == part_leaf.lower()]
         if not matched:
             raise ValueError(f"[CRITICAL] Loaded part not found: {part_leaf}")
         target_part = matched[0]
-    return target_part.Leaf, [(b, b.Tag) for b in target_part.Bodies], target_part
+    loaded_on_demand = _ensure_part_fully_loaded(target_part, auto_load_fully=auto_load_fully)
+    return target_part.Leaf, [(b, b.Tag) for b in target_part.Bodies], target_part, [], loaded_on_demand
 
 
-def _inspect_single_target(session, uf, target_name, body_items, owning_part, include_faces=True, max_bodies=40):
+def _aabb_min_distance(a, b):
+    dx = max(0.0, a[0] - b[3], b[0] - a[3])
+    dy = max(0.0, a[1] - b[4], b[1] - a[4])
+    dz = max(0.0, a[2] - b[5], b[2] - a[5])
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _inspect_single_target(
+    session,
+    uf,
+    target_name,
+    body_items,
+    owning_part,
+    include_faces=True,
+    max_bodies=40,
+    max_faces_per_body=400,
+    ambiguous_matches=None,
+    loaded_on_demand=False,
+):
     solids = 0
     sheets = 0
     bodies_out = []
-    for idx, (body_obj, btag) in enumerate(body_items[:max_bodies]):
+    all_aabbs = []
+    overall_mins = [float("inf"), float("inf"), float("inf")]
+    overall_maxs = [float("-inf"), float("-inf"), float("-inf")]
+
+    lim_b = max(1, int(max_bodies))
+    lim_f = max(1, int(max_faces_per_body))
+
+    for idx, (body_obj, btag) in enumerate(body_items):
         btype = uf.Modeling.AskBodyType(btag)
         is_solid = (btype == NXOpen.UF.UFConstants.UF_MODL_SOLID_BODY)
         if is_solid:
             solids += 1
         else:
             sheets += 1
-        bbox = list(uf.ModlGeneral.AskBoundingBox(btag))
+        bbox = [float(x) for x in uf.ModlGeneral.AskBoundingBox(btag)]
+        all_aabbs.append(bbox)
+        for ax in range(3):
+            if bbox[ax] < overall_mins[ax]:
+                overall_mins[ax] = bbox[ax]
+            if bbox[ax + 3] > overall_maxs[ax]:
+                overall_maxs[ax] = bbox[ax + 3]
+
+        if idx >= lim_b:
+            continue
+
         dims = [round(bbox[3] - bbox[0], 4), round(bbox[4] - bbox[1], 4), round(bbox[5] - bbox[2], 4)]
         faces = list(body_obj.GetFaces()) if hasattr(body_obj, "GetFaces") else []
         edges = list(body_obj.GetEdges()) if hasattr(body_obj, "GetEdges") else []
 
         face_summary = Counter()
         cylindrical_radii = set()
+        faces_truncated = False
         if include_faces:
-            for fc in faces:
+            faces_truncated = len(faces) > lim_f
+            for fc in faces[:lim_f]:
                 fdata = uf.Modeling.AskFaceData(fc.Tag)
                 ftype = fdata[0]
                 tname = FACE_TYPE_MAP.get(ftype, f"Type_{ftype}")
@@ -334,19 +691,33 @@ def _inspect_single_target(session, uf, target_name, body_items, owning_part, in
             "size_xyz": dims,
             "face_count": len(faces),
             "edge_count": len(edges),
+            "faces_truncated": faces_truncated,
             "face_types": dict(face_summary),
             "analytic_radii_mm": sorted(cylindrical_radii)[:25],
         })
 
-    return {
+    overall_bbox = (
+        [round(overall_mins[0], 4), round(overall_mins[1], 4), round(overall_mins[2], 4),
+         round(overall_maxs[0], 4), round(overall_maxs[1], 4), round(overall_maxs[2], 4)]
+        if body_items else None
+    )
+
+    out = {
         "target": target_name,
         "owning_part": owning_part.Leaf,
         "is_modified": bool(getattr(owning_part, "IsModified", False)),
+        "is_fully_loaded": bool(getattr(owning_part, "IsFullyLoaded", True)),
+        "loaded_on_demand": bool(loaded_on_demand),
         "body_count": len(body_items),
         "solid_count": solids,
         "sheet_count": sheets,
+        "bodies_truncated": len(body_items) > lim_b,
+        "overall_bbox_min_max": overall_bbox,
         "bodies": bodies_out,
     }
+    if ambiguous_matches:
+        out["ambiguous_matches"] = ambiguous_matches
+    return out, all_aabbs
 
 
 def inspect_geometry(
@@ -357,37 +728,81 @@ def inspect_geometry(
     part_leaf=None,
     include_faces=True,
     max_bodies=40,
+    max_faces_per_body=400,
+    auto_load_fully=True,
 ):
-    """Measure true solid counts, analytic face radii, bounding boxes, and min-distance clash between 2 targets."""
+    """L2 precision verification: full body counts, bounded face inspection, partial-load guard, and AABB-pruned AskMinimumDist."""
     _require_nx()
-    name_a, items_a, part_a = _get_target_bodies(session, component_name=component_name, part_leaf=part_leaf)
-    report = {
-        "primary": _inspect_single_target(session, uf, name_a, items_a, part_a, include_faces=include_faces, max_bodies=max_bodies),
-    }
+    name_a, items_a, part_a, amb_a, lod_a = _get_target_bodies(
+        session, component_name=component_name, part_leaf=part_leaf, auto_load_fully=auto_load_fully
+    )
+    prim_dict, aabbs_a = _inspect_single_target(
+        session,
+        uf,
+        name_a,
+        items_a,
+        part_a,
+        include_faces=include_faces,
+        max_bodies=max_bodies,
+        max_faces_per_body=max_faces_per_body,
+        ambiguous_matches=amb_a,
+        loaded_on_demand=lod_a,
+    )
+    report = {"primary": prim_dict}
 
     if target_component_name:
-        name_b, items_b, part_b = _get_target_bodies(session, component_name=target_component_name)
-        report["secondary"] = _inspect_single_target(
-            session, uf, name_b, items_b, part_b, include_faces=False, max_bodies=max_bodies
+        name_b, items_b, part_b, amb_b, lod_b = _get_target_bodies(
+            session, component_name=target_component_name, auto_load_fully=auto_load_fully
         )
+        sec_dict, aabbs_b = _inspect_single_target(
+            session,
+            uf,
+            name_b,
+            items_b,
+            part_b,
+            include_faces=False,
+            max_bodies=max_bodies,
+            max_faces_per_body=max_faces_per_body,
+            ambiguous_matches=amb_b,
+            loaded_on_demand=lod_b,
+        )
+        report["secondary"] = sec_dict
         if not items_a or not items_b:
             raise RuntimeError(f"[CRITICAL] Cannot measure clearance: empty bodies in {name_a} or {name_b}")
+
+        # Exact AABB lower-bound branch-and-bound pruning across all bodies
+        pairs = []
+        for ia, (_, ta) in enumerate(items_a):
+            ba = aabbs_a[ia]
+            for ib, (_, tb) in enumerate(items_b):
+                d_box = _aabb_min_distance(ba, aabbs_b[ib])
+                pairs.append((d_box, ia, ta, ib, tb))
+        pairs.sort(key=lambda x: x[0])
+
         min_d = None
         best_pair = None
-        for ia, (_, ta) in enumerate(items_a[:max_bodies]):
-            for ib, (_, tb) in enumerate(items_b[:max_bodies]):
-                dist, pt1, pt2 = uf.Modeling.AskMinimumDist(ta, tb, 0, [0.0, 0.0, 0.0], 0, [0.0, 0.0, 0.0])
-                if min_d is None or dist < min_d:
-                    min_d = dist
-                    best_pair = {
-                        "body_a_index": ia,
-                        "body_b_index": ib,
-                        "minimum_distance_mm": round(float(dist), 5),
-                        "clash": bool(dist <= 0.001),
-                        "point_on_a": [round(float(x), 4) for x in pt1],
-                        "point_on_b": [round(float(x), 4) for x in pt2],
-                    }
+        kernel_calls = 0
+        for d_box, ia, ta, ib, tb in pairs:
+            if min_d is not None and d_box >= min_d - 1e-6:
+                break
+            dist, pt1, pt2 = uf.Modeling.AskMinimumDist(ta, tb, 0, [0.0, 0.0, 0.0], 0, [0.0, 0.0, 0.0])
+            kernel_calls += 1
+            if min_d is None or dist < min_d:
+                min_d = dist
+                best_pair = {
+                    "body_a_index": ia,
+                    "body_b_index": ib,
+                    "minimum_distance_mm": round(float(dist), 5),
+                    "clash": bool(dist <= 0.001),
+                    "point_on_a": [round(float(x), 4) for x in pt1],
+                    "point_on_b": [round(float(x), 4) for x in pt2],
+                }
         report["clearance"] = best_pair
+        report["clearance_stats"] = {
+            "total_pairs": len(pairs),
+            "exact_kernel_calls": kernel_calls,
+            "aabb_pruned_pairs": len(pairs) - kernel_calls,
+        }
 
     return report
 
@@ -428,8 +843,46 @@ def set_fine_display(session, part_leaf=None, shaded_tol=0.02, adv_vis_tol=0.02)
     return {"updated_parts": updated_parts, "shaded_tolerance": float(shaded_tol), "adv_vis_tolerance": float(adv_vis_tol)}
 
 
-def capture_view(session, uf, out_png_path, view_name=None, fit=True, rendering_style=None):
-    """Orient active NX graphics viewport and export PNG screenshot using ImageExportBuilder."""
+def _collect_isolated_paths_and_keep_tags(session, isolate_components):
+    """Resolve isolated component queries (names or occurrence_paths) and return all kept body tags plus blankable objects."""
+    root_comp, _ = _get_assembly_root(session)
+    if root_comp is None:
+        raise RuntimeError("[CRITICAL] isolate_components requires an active assembly in DisplayPart/WorkPart.")
+
+    all_nodes = _walk_occurrences(root_comp, max_depth=32)
+    keep_paths = set()
+    resolved_queries = []
+    for q in isolate_components:
+        comp, occ_path, _ = _resolve_component_by_query(session, q)
+        resolved_queries.append(occ_path)
+        for sub_comp, sub_path, _, _ in _walk_occurrences(comp, start_path=occ_path, max_depth=32):
+            keep_paths.add(sub_path)
+
+    to_blank = []
+    for comp, occ_path, _, _ in all_nodes:
+        if occ_path in keep_paths:
+            continue
+        proto = comp.Prototype.OwningPart
+        if not bool(getattr(proto, "IsFullyLoaded", True)):
+            continue
+        for b in proto.Bodies:
+            occ = comp.FindOccurrence(b)
+            obj = occ if occ is not None else b
+            if hasattr(obj, "IsBlanked") and not obj.IsBlanked:
+                to_blank.append(obj)
+    return resolved_queries, to_blank
+
+
+def capture_view(
+    session,
+    uf,
+    out_png_path,
+    view_name=None,
+    fit=True,
+    rendering_style=None,
+    isolate_components=None,
+):
+    """Orient active NX graphics viewport and export PNG screenshot using ImageExportBuilder (with optional auto-restored isolation)."""
     _require_nx()
     disp = session.Parts.Display
     if disp is None:
@@ -439,36 +892,55 @@ def capture_view(session, uf, out_png_path, view_name=None, fit=True, rendering_
     if os.path.exists(out_abs):
         os.remove(out_abs)
 
-    wv = disp.ModelingViews.WorkView
-    if rendering_style:
-        style_enum = getattr(NXOpen.View.RenderingStyleType, rendering_style, None)
-        if style_enum is None:
-            raise ValueError(f"[CRITICAL] Unknown rendering_style: {rendering_style}")
-        wv.RenderingStyle = style_enum
+    resolved_isolated = []
+    temp_blanked = []
+    if isolate_components:
+        resolved_isolated, temp_blanked = _collect_isolated_paths_and_keep_tags(session, isolate_components)
 
-    if view_name:
-        canned = getattr(NXOpen.View.Canned, view_name, None)
-        if canned is None:
-            raise ValueError(
-                f"[CRITICAL] Unknown canned view '{view_name}'. Valid: Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric"
-            )
-        scale_adj = NXOpen.View.ScaleAdjustment.Fit if fit else NXOpen.View.ScaleAdjustment.Current
-        wv.Orient(canned, scale_adj)
-    elif fit:
-        wv.Fit()
+    try:
+        if temp_blanked:
+            session.DisplayManager.BlankObjects(temp_blanked)
 
-    ui = NXOpen.UI.GetUI()
-    img_builder = ui.CreateImageExportBuilder()
-    img_builder.FileFormat = NXOpen.Gateway.ImageExportBuilder.FileFormats.Png
-    img_builder.FileName = out_abs
-    img_builder.BackgroundOption = NXOpen.Gateway.ImageExportBuilder.BackgroundOptions.Original
-    img_builder.EnhanceEdges = True
-    img_builder.Commit()
-    img_builder.Destroy()
+        wv = disp.ModelingViews.WorkView
+        if rendering_style:
+            style_enum = getattr(NXOpen.View.RenderingStyleType, rendering_style, None)
+            if style_enum is None:
+                raise ValueError(f"[CRITICAL] Unknown rendering_style: {rendering_style}")
+            wv.RenderingStyle = style_enum
 
-    if not os.path.exists(out_abs):
-        raise RuntimeError(f"[CRITICAL] NX ImageExportBuilder finished without writing PNG: {out_abs}")
-    return {"png_path": out_abs, "bytes": os.path.getsize(out_abs), "view_name": view_name, "fit": fit}
+        if view_name:
+            canned = getattr(NXOpen.View.Canned, view_name, None)
+            if canned is None:
+                raise ValueError(
+                    f"[CRITICAL] Unknown canned view '{view_name}'. Valid: Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric"
+                )
+            scale_adj = NXOpen.View.ScaleAdjustment.Fit if fit else NXOpen.View.ScaleAdjustment.Current
+            wv.Orient(canned, scale_adj)
+        elif fit:
+            wv.Fit()
+
+        ui = NXOpen.UI.GetUI()
+        img_builder = ui.CreateImageExportBuilder()
+        img_builder.FileFormat = NXOpen.Gateway.ImageExportBuilder.FileFormats.Png
+        img_builder.FileName = out_abs
+        img_builder.BackgroundOption = NXOpen.Gateway.ImageExportBuilder.BackgroundOptions.Original
+        img_builder.EnhanceEdges = True
+        img_builder.Commit()
+        img_builder.Destroy()
+
+        if not os.path.exists(out_abs):
+            raise RuntimeError(f"[CRITICAL] NX ImageExportBuilder finished without writing PNG: {out_abs}")
+        return {
+            "png_path": out_abs,
+            "bytes": os.path.getsize(out_abs),
+            "view_name": view_name,
+            "fit": fit,
+            "isolated_components": resolved_isolated,
+            "temporarily_blanked_bodies": len(temp_blanked),
+        }
+    finally:
+        if temp_blanked:
+            session.DisplayManager.UnblankObjects(temp_blanked)
 
 
 def _detect_step_schema(step_path):

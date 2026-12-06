@@ -5,6 +5,11 @@
 ## 为什么做专用 NXMCP（而不是泛化开源底座）
 - **实时接管当前打开的 NX 窗口**：通过本机编译的 `.NET Bridge + WinForms Timer + Session.Execute`，在 NX 主 UI 线程执行高精度 `NXOpen` / `NXOpen.UF` Python 代码，**不卡死缩放/旋转操作**；每步自动写入 `UndoMark`，**脚本中途报错自动 `UndoToMark` 回滚**；`nx_list_undo_marks` / `nx_undo`（默认禁跨用户手工标记）/ `nx_redo`（带 `DisplayPart/WorkPart` 上下文锚点恢复与界面手工栈冲突失效保护）稳定可靠。
 - **防误覆盖与重建硬门禁**：保存前自动快照至 `_nxmcp_backups/` 并写入 `.nxmcp_manifest.json` 指纹；`nx_safe_save` 默认 `SaveComponents.FalseValue` 绝不连带覆盖未备份子零件，遇 `HAND_EDITED_ON_DISK` 外部手改痕迹默认硬阻断；支持 `nx_set_directory_lock`（`.nxmcp_lock.json` 目录保护锁）；`nx_restore_backup` 支持 `BasePart.Reopen` 即时重载刷新；`nx_exec_python` 双重（AST + 运行时 I/O）拦截直调 `.Save/.SaveAs/.CloseAll/.Close`、`os.replace`/`shutil` 与 `%TEMP%` 外 `.prt` 写入。
+- **大装配漏斗式 L0→L3 分流读取（适配数百零件 3D 模型）**：
+  - `nx_get_session_state` 默认仅返回 L0 极简摘要与全量脏零件列表（不倾倒几百行装配树），支持表达式关键词检索（`expr_filter`）；
+  - `nx_query_assembly`（L1）支持逐层展开 `parent_path`、关键词、空间 `bbox_region` 邻近件筛选与唯一 **`occurrence_path`**（区分同款标准件实例）；
+  - `nx_inspect_geometry`（L2）支持部分加载按需拉单件（`LoadThisPartFully()`）、全量实体统计不截断、面遍历保护与 **AABB 数学下界剪枝加速测距**；
+  - `nx_capture_view` 支持 `isolate_components` 局部孤立显隐截图并自动还原。
 - **硬核工程精度工具**：真实体/面类型与圆弧半径核验（`AskFaceData`）、全局精确包围盒与组件最小间隙/干涉检查（`AskMinimumDist`）、DXF 真圆弧曲线提取、Facet 精细化防多边形显示、实时视口截图自检（`ImageExportBuilder`）。
 - **本机官方 XML API 精准检索**：离线 SQLite FTS5 索引 `<UGII_BASE_DIR>\NXBIN\managed\NXOpen*.xml`，换机器或换 NX 版本只需改环境变量即可自动适配新版本文档与编译桥接器。
 

@@ -65,10 +65,57 @@ def nx_ping() -> str:
 
 
 @mcp.tool()
-def nx_get_session_state() -> str:
-    """Inspect active Siemens NX WorkPart, DisplayPart, loaded parts, unsaved IsModified flags, expressions, and assembly tree."""
+def nx_get_session_state(
+    summary_only: bool = True,
+    tree_depth: int = 1,
+    expr_filter: str = "",
+    expr_limit: int = 80,
+    parts_limit: int = 100,
+) -> str:
+    """L0 lightweight session overview: active WorkPart/DisplayPart, FULL unsaved IsModified list, filtered expressions, and top assembly stats.
+
+    In large assemblies (hundreds of parts), keep summary_only=True to avoid context bloat, then use nx_query_assembly to drill down.
+    """
+    params = {
+        "summary_only": bool(summary_only),
+        "tree_depth": int(tree_depth),
+        "expr_filter": expr_filter or None,
+        "expr_limit": int(expr_limit),
+        "parts_limit": int(parts_limit),
+    }
     return json.dumps(
-        _send_bridge_request({"action": "session_state", "undo": False}),
+        _send_bridge_request({"action": "session_state", "undo": False, "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_query_assembly(
+    parent_path: str = "",
+    depth: int = 0,
+    keyword: str = "",
+    bbox_region: list[float] | None = None,
+    include_bbox: bool = False,
+    include_suppressed: bool = True,
+    limit: int = 60,
+) -> str:
+    """L1 assembly drill-down & search: expand 1 level by parent_path, match keyword across names/paths, or filter leaf parts by 3D bbox_region [xmin, ymin, zmin, xmax, ymax, zmax].
+
+    Returns unambiguous occurrence_path strings (e.g. 'ROOT/SUB/BOLT#2') so duplicate standard parts can be targeted individually.
+    Pass depth=0 to auto-choose (1 for hierarchy browse, 16 for keyword/bbox search).
+    """
+    params = {
+        "parent_path": parent_path or None,
+        "depth": int(depth) if int(depth) > 0 else None,
+        "keyword": keyword or None,
+        "bbox_region": [float(x) for x in bbox_region] if bbox_region else None,
+        "include_bbox": bool(include_bbox),
+        "include_suppressed": bool(include_suppressed),
+        "limit": int(limit),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "query_assembly", "undo": False, "params": params}),
         ensure_ascii=False,
         indent=2,
     )
@@ -115,13 +162,19 @@ def nx_inspect_geometry(
     target_component_name: str = "",
     part_leaf: str = "",
     include_faces: bool = True,
+    max_bodies: int = 40,
+    max_faces_per_body: int = 400,
+    auto_load_fully: bool = True,
 ) -> str:
-    """Measure solid/sheet counts, exact analytic face radii (cylinders/cones/torus), bounding boxes, and exact 3D minimum distance/clash."""
+    """L2 precision geometry verification: full solid/sheet counts, analytic face radii, AABB-pruned 3D clearance, and occurrence_path targeting."""
     params = {
         "component_name": component_name or None,
         "target_component_name": target_component_name or None,
         "part_leaf": part_leaf or None,
-        "include_faces": include_faces,
+        "include_faces": bool(include_faces),
+        "max_bodies": int(max_bodies),
+        "max_faces_per_body": int(max_faces_per_body),
+        "auto_load_fully": bool(auto_load_fully),
     }
     return json.dumps(
         _send_bridge_request({"action": "inspect_geometry", "undo": False, "params": params}),
@@ -136,13 +189,18 @@ def nx_capture_view(
     view_name: str = "Trimetric",
     fit: bool = True,
     rendering_style: str = "ShadedWithEdges",
+    isolate_components: list[str] | None = None,
 ) -> str:
-    """Orient the live NX graphics viewport (Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric) and export a PNG screenshot."""
+    """Orient the live NX graphics viewport (Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric) and export a PNG screenshot.
+
+    In large assemblies, pass isolate_components=['SUB/COMP#1', ...] to temporarily hide unrelated bodies for unobstructed local inspection (automatically unblanked afterward).
+    """
     params = {
         "out_png_path": out_png_path,
         "view_name": view_name or None,
         "fit": fit,
         "rendering_style": rendering_style or None,
+        "isolate_components": list(isolate_components) if isolate_components else None,
     }
     return json.dumps(
         _send_bridge_request({"action": "capture_view", "undo": False, "params": params}),

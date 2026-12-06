@@ -19,7 +19,22 @@ Never escalate to a heavier level than needed. Rebuilding an entire directory wh
 
 ---
 
-## 2. Save, Undo ("上一步"), Redo ("下一步") & Backup Recovery Rules
+## 2. Large-Assembly Funnel Read Protocol (Mandatory for 100+ Part Models: L0 → L1 → L2 → L3)
+Never dump an entire multi-hundred-part assembly tree or inspect all bodies blindly. Always narrow scope down like a funnel:
+1. **L0 Overview**: Start with `nx_get_session_state(summary_only=True)` (default). It returns total node counts, level-1 subassemblies, FULL unsaved `modified_parts`, and optional `expr_filter` without flooding context.
+2. **L1 Targeted Drill-Down**: Use `nx_query_assembly(...)` to locate the 2~5 components relevant to the task:
+   - Browse one level at a time via `parent_path="..."`;
+   - Search by `keyword="..."`;
+   - Find spatial neighbors via `bbox_region=[xmin, ymin, zmin, xmax, ymax, zmax]`.
+   - Always use the returned unambiguous **`occurrence_path`** (e.g. `SUB_NEAR/BOLT#2`) when duplicate standard parts exist.
+3. **L2 Local Inspection & Isolated View**:
+   - Call `nx_inspect_geometry(component_name=<occurrence_path>, target_component_name=..., include_faces=False)` first (`auto_load_fully=True` loads ONLY the target part via `LoadThisPartFully()`; AABB branch-and-bound prunes distant bodies automatically). Turn on `include_faces=True` only on the single targeted part.
+   - In crowded assemblies, pass `isolate_components=[...]` to `nx_capture_view` so outer housings are temporarily hidden for visual inspection and cleanly restored afterward.
+4. **L3 Single-Part Write**: Switch `WorkPart` to the targeted single part, edit with `undo=True`, and save only that part via `nx_safe_save(save_work_only=True)`.
+
+---
+
+## 3. Save, Undo ("上一步"), Redo ("下一步") & Backup Recovery Rules
 1. **Inspect First**: Always call `nx_get_session_state` before touching any part. Notice any part with `is_modified: true` (the user may have unsaved manual GUI edits in progress!).
 2. **Atomic Undo / Redo**:
    - All geometry edits via `nx_exec_python` automatically set an `NXMCP:` Undo mark, snapshot `DisplayPart + WorkPart + UndoMark` anchors, and auto-roll back via `UndoToMark` if the script throws an exception.
@@ -33,7 +48,7 @@ Never escalate to a heavier level than needed. Rebuilding an entire directory wh
 
 ---
 
-## 3. Precision CAD & NX 2312 API Rules
+## 4. Precision CAD & NX 2312 API Rules
 1. **No API Guessing**: Call `nx_lookup_api` first whenever unsure of a class, method signature, enum name, or `NXOpen.UF` return tuple in the installed NX version. Note: in NX Python, C# `UFModl` members are split across `uf.Modeling` (`AskFaceData`, `AskBodyType`, `AskMinimumDist`), `uf.ModlGeneral` (`AskBoundingBox`, `AskBoundingBoxExact`), and `uf.Modl` (`CreateRevolved`, `BooleanBody`), and `FeatureSigns` is `NXOpen.UF.ModlFeatureSigns`.
 2. **Revolve Crashes in NX 2312**: Avoid `RevolveBuilder` on complex closed loops (known native memory crash). Use `nxp.revolve_closed_profile_uf(...)` (`UF.Modl.CreateRevolved` + `UF.Curve.CreateLine/CreateArcThru3pts`) instead.
 3. **True Curves & Fine Display**: Never approximate circles/arcs with polygon chords. Preserve true `ARC/CIRCLE` geometry (`nx_dxf_read_curves` + `nx_inspect_geometry` checking `analytic_radii_mm`) and run `nx_set_fine_display` (`0.02 mm`) so circles do not display faceted.
@@ -42,7 +57,7 @@ Never escalate to a heavier level than needed. Rebuilding an entire directory wh
 
 ---
 
-## 4. Verification Loop ("See & Measure Before Claiming Done")
+## 5. Verification Loop ("See & Measure Before Claiming Done")
 After creating or modifying geometry:
 1. Call `nx_inspect_geometry` to verify `solid_count >= 1`, `sheet_count == 0`, exact bounding box / `size_xyz`, `analytic_radii_mm`, and `minimum_distance_mm` / `clash` against mating components.
 2. Call `nx_capture_view` on the open NX window (`Front` / `Right` / `Trimetric`), inspect the exported PNG, and verify visual alignment against user arrows/annotations before reporting completion.
