@@ -43,7 +43,8 @@ if (-not (Test-Path $csc)) {
 }
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$csFile = Join-Path $scriptDir "NXMCPBridge.cs"
+$csMain = Join-Path $scriptDir "NXMCPBridge.cs"
+$csUndo = Join-Path $scriptDir "UndoRedoManager.cs"
 $outDll = Join-Path $scriptDir "NXMCPBridge.dll"
 $startupDir = Join-Path $scriptDir "ugii_user_dir\startup"
 New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
@@ -61,7 +62,8 @@ $argsList = @(
     "/reference:$($nxDlls[3])",
     "/reference:System.Windows.Forms.dll",
     "/reference:System.Web.Extensions.dll",
-    $csFile
+    $csMain,
+    $csUndo
 )
 
 & $csc @argsList

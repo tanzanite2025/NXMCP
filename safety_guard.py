@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 
+import nx_context
+
 
 MANIFEST_FILENAME = ".nxmcp_manifest.json"
 LOCK_FILENAME = ".nxmcp_lock.json"
@@ -301,20 +303,6 @@ def list_backups(path, backup_subdir="_nxmcp_backups"):
     }
 
 
-def _find_open_part_by_path(session, abs_path):
-    if session is None:
-        return None
-    norm = os.path.normcase(os.path.abspath(abs_path))
-    for p in session.Parts:
-        try:
-            p_path = os.path.abspath(p.FullPath)
-        except Exception:
-            continue
-        if os.path.normcase(p_path) == norm:
-            return p
-    return None
-
-
 def restore_backup(
     backup_path,
     target_prt_path,
@@ -333,7 +321,7 @@ def restore_backup(
     if not os.path.isfile(abs_backup):
         raise FileNotFoundError(f"[CRITICAL] Backup snapshot does not exist: {abs_backup}")
 
-    open_part = _find_open_part_by_path(session, abs_target)
+    open_part = nx_context.find_open_part_by_path(session, abs_target)
     if open_part is not None and getattr(open_part, "IsModified", False):
         raise RuntimeError(
             f"[CRITICAL] Target part '{open_part.Leaf}' has unsaved in-memory edits in NX UI ({abs_target}). "
@@ -356,7 +344,10 @@ def restore_backup(
         import NXOpen
 
         work_before = session.Parts.Work
-        was_work = work_before is not None and os.path.normcase(os.path.abspath(work_before.FullPath)) == os.path.normcase(abs_target)
+        was_work = (
+            work_before is not None
+            and os.path.normcase(nx_context.part_full_path(work_before)) == os.path.normcase(abs_target)
+        )
         res = open_part.Reopen(
             NXOpen.BasePart.CloseWholeTree.FalseValue,
             NXOpen.BasePart.CloseModified.CloseModified,
@@ -393,7 +384,7 @@ def ensure_safe_part_write(part_path, session=None, allow_overwrite=False, creat
     abs_path = os.path.abspath(part_path)
     existed = os.path.exists(abs_path)
 
-    open_part = _find_open_part_by_path(session, abs_path)
+    open_part = nx_context.find_open_part_by_path(session, abs_path)
     if open_part is not None and getattr(open_part, "IsModified", False) and not allow_overwrite:
         raise RuntimeError(
             f"[CRITICAL] Target part has unsaved in-memory edits in NX UI: {abs_path}. "
@@ -439,17 +430,13 @@ def preflight_rebuild(target_dir, session=None, create_full_snapshot=True, tag="
     open_parts_in_target_dir = []
     norm_dir = os.path.normcase(abs_dir)
     if session is not None:
-        for p in session.Parts:
-            leaf = getattr(p, "Leaf", str(p))
-            try:
-                full = os.path.abspath(p.FullPath)
-            except Exception:
-                full = ""
-            is_mod = bool(getattr(p, "IsModified", False))
+        for info in nx_context.iter_session_parts(session):
+            full = info["full_path"]
+            is_mod = info["is_modified"]
             if is_mod:
-                modified_in_session.append({"leaf": leaf, "full_path": full})
-            if full and os.path.normcase(full).startswith(norm_dir + os.sep):
-                open_parts_in_target_dir.append({"leaf": leaf, "full_path": full, "is_modified": is_mod})
+                modified_in_session.append({"leaf": info["leaf"], "full_path": full})
+            if full and info["norm_path"].startswith(norm_dir.rstrip("\\/") + os.sep):
+                open_parts_in_target_dir.append({"leaf": info["leaf"], "full_path": full, "is_modified": is_mod})
 
     lock_info = get_directory_lock(abs_dir)
     edit_scan = inspect_manual_edits(abs_dir)

@@ -14,6 +14,7 @@ _ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 
+import dxf_reader
 import nx_api_index
 import nx_precision_lib as nxp
 import safety_guard
@@ -25,7 +26,9 @@ BRIDGE_PORT = int(os.environ.get("NXMCP_PORT", "18312"))
 
 
 def _send_bridge_request(payload, timeout_sec=95.0):
-    raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    wire_payload = dict(payload)
+    wire_payload.setdefault("timeout_ms", int(max(1.0, float(timeout_sec)) * 1000))
+    raw = json.dumps(wire_payload, ensure_ascii=False).encode("utf-8")
     frame = struct.pack(">I", len(raw)) + raw
     try:
         with socket.create_connection((BRIDGE_HOST, BRIDGE_PORT), timeout=timeout_sec) as sock:
@@ -374,7 +377,7 @@ def nx_lookup_api(query: str, kind: str = "", limit: int = 12, nx_base_dir: str 
 @mcp.tool()
 def nx_dxf_read_curves(dxf_path: str, stitch_tol: float = 0.05) -> str:
     """Offline precision DXF curve reader: extracts LINE/ARC/CIRCLE entities, true radii, and stitched closed loops."""
-    return json.dumps(nxp.read_dxf_curves(dxf_path, stitch_tol=stitch_tol), ensure_ascii=False, indent=2)
+    return json.dumps(dxf_reader.read_dxf_curves(dxf_path, stitch_tol=stitch_tol), ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":
