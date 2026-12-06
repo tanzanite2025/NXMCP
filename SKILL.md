@@ -48,7 +48,17 @@ Never dump an entire multi-hundred-part assembly tree or inspect all bodies blin
 
 ---
 
-## 4. Precision CAD & NX 2312 API Rules
+## 4. Semantic High-Precision Building Blocks (Prefer Over Raw Scripting)
+Use these 5 high-density semantic tools BEFORE writing raw `nx_exec_python` scripts — each executes atomically with Undo/Rollback and returns live verified dimensions:
+1. **`nx_create_primitive`**: Create `block`, `cylinder`, hollow `tube` (`outer_diameter` + `inner_diameter`), `cone`, or UF `revolve_profile` in 1 call, with optional `unite`/`subtract` and `coplanar_overlap_mm`.
+2. **`nx_extrude_profile`**: Extrude/cut closed `LINE/ARC/CIRCLE` segments (directly compatible with `nx_dxf_read_curves` output — never discretize arcs) on `XY/XZ/YZ`/custom planes with automatic `through_all`.
+3. **`nx_drill_holes`**: Batch-drill through/blind/counterbored holes from `points`, rectangular `grid`, or circular `bolt_circle` PCD patterns in 1 boolean.
+4. **`nx_modify_features`**: Semantic `edge_chamfer` / `edge_blend` using geometric selectors (`all_top_edges`, `all_bottom_edges`, `vertical_edges`, `circular_edges` + `radius_range`, `bbox_edges` — never guess Edge Tags), batch `edit_expressions` + `DoUpdate`, or multi-body `boolean`.
+5. **`nx_place_or_move_component`**: Add standard parts or translate & rotate components around an arbitrary `rotate_pivot`, optionally verifying `check_clearance_with` in the same call.
+
+---
+
+## 5. Precision CAD & NX 2312 API Rules
 1. **No API Guessing**: Call `nx_lookup_api` first whenever unsure of a class, method signature, enum name, or `NXOpen.UF` return tuple in the installed NX version. Note: in NX Python, C# `UFModl` members are split across `uf.Modeling` (`AskFaceData`, `AskBodyType`, `AskMinimumDist`), `uf.ModlGeneral` (`AskBoundingBox`, `AskBoundingBoxExact`), and `uf.Modl` (`CreateRevolved`, `BooleanBody`), and `FeatureSigns` is `NXOpen.UF.ModlFeatureSigns`.
 2. **Revolve Crashes in NX 2312**: Avoid `RevolveBuilder` on complex closed loops (known native memory crash). Use `nxp.revolve_closed_profile_uf(...)` (`UF.Modl.CreateRevolved` + `UF.Curve.CreateLine/CreateArcThru3pts`) instead.
 3. **True Curves & Fine Display**: Never approximate circles/arcs with polygon chords. Preserve true `ARC/CIRCLE` geometry (`nx_dxf_read_curves` + `nx_inspect_geometry` checking `analytic_radii_mm`) and run `nx_set_fine_display` (`0.02 mm`) so circles do not display faceted.
@@ -57,7 +67,7 @@ Never dump an entire multi-hundred-part assembly tree or inspect all bodies blin
 
 ---
 
-## 5. Verification Loop ("See & Measure Before Claiming Done")
+## 6. Verification Loop ("See & Measure Before Claiming Done")
 After creating or modifying geometry:
 1. Call `nx_inspect_geometry` to verify `solid_count >= 1`, `sheet_count == 0`, exact bounding box / `size_xyz`, `analytic_radii_mm`, and `minimum_distance_mm` / `clash` against mating components.
 2. Call `nx_capture_view` on the open NX window (`Front` / `Right` / `Trimetric`), inspect the exported PNG, and verify visual alignment against user arrows/annotations before reporting completion.

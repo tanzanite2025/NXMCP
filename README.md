@@ -10,6 +10,12 @@
   - `nx_query_assembly`（L1）支持逐层展开 `parent_path`、关键词、空间 `bbox_region` 邻近件筛选与唯一 **`occurrence_path`**（区分同款标准件实例）；
   - `nx_inspect_geometry`（L2）支持部分加载按需拉单件（`LoadThisPartFully()`）、全量实体统计不截断、面遍历保护与 **AABB 数学下界剪枝加速测距**；
   - `nx_capture_view` 支持 `isolate_components` 局部孤立显隐截图并自动还原。
+- **5 大高密度“语义级复合工程积木”（`nx_building_blocks.py`，更省更准）**：
+  - `nx_create_primitive`（方块/圆柱/一步空心圆管 `tube`/圆锥/防崩溃 UF 旋转，带避共面融合与即时尺寸返回）；
+  - `nx_extrude_profile`（直插精确 `LINE/ARC/CIRCLE` 与 DXF 曲线轮廓拉伸，支持 `through_all` 自动算贯穿切槽）；
+  - `nx_drill_holes`（点列/矩形阵列/圆周 PCD 阵列孔与沉头阶梯孔一键批打）；
+  - `nx_modify_features`（无需猜 Tag 的语义选边倒斜/倒圆 `all_top_edges` / `vertical_edges` / `circular_edges` + `edit_expressions` 联动刷新 + 布尔）；
+  - `nx_place_or_move_component`（装配加件与绕任意枢轴点旋转调姿，同一次返回直接可选 `check_clearance_with` 验干涉）。
 - **硬核工程精度工具**：真实体/面类型与圆弧半径核验（`AskFaceData`）、全局精确包围盒与组件最小间隙/干涉检查（`AskMinimumDist`）、DXF 真圆弧曲线提取、Facet 精细化防多边形显示、实时视口截图自检（`ImageExportBuilder`）。
 - **本机官方 XML API 精准检索**：离线 SQLite FTS5 索引 `<UGII_BASE_DIR>\NXBIN\managed\NXOpen*.xml`，换机器或换 NX 版本只需改环境变量即可自动适配新版本文档与编译桥接器。
 

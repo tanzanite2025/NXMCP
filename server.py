@@ -213,6 +213,183 @@ def nx_capture_view(
 
 
 @mcp.tool()
+def nx_create_primitive(
+    shape: str,
+    origin: list[float] | None = None,
+    axis: str = "Z",
+    size_xyz: list[float] | None = None,
+    diameter: float | None = None,
+    outer_diameter: float | None = None,
+    inner_diameter: float | None = None,
+    top_diameter: float = 0.0,
+    height: float | None = None,
+    profile_segments: list[dict] | None = None,
+    limit_deg: list[str] | None = None,
+    boolean_op: str = "create",
+    target_body_index: int = 0,
+    coplanar_overlap_mm: float = 0.0,
+) -> str:
+    """Semantic CAD block: build block/cylinder/hollow tube/cone/UF-revolve with optional unite/subtract, coplanar overlap guard, and built-in radius/bbox verification.
+
+    Use shape='tube' (outer_diameter, inner_diameter, height) to create sleeves/rings in 1 call.
+    Returns live solid counts, size_xyz, and analytic_radii_mm immediately.
+    """
+    params = {
+        "shape": shape,
+        "origin": [float(x) for x in origin] if origin else [0.0, 0.0, 0.0],
+        "axis": axis,
+        "size_xyz": [float(x) for x in size_xyz] if size_xyz else None,
+        "diameter": float(diameter) if diameter is not None else None,
+        "outer_diameter": float(outer_diameter) if outer_diameter is not None else None,
+        "inner_diameter": float(inner_diameter) if inner_diameter is not None else None,
+        "top_diameter": float(top_diameter),
+        "height": float(height) if height is not None else None,
+        "profile_segments": profile_segments,
+        "limit_deg": tuple(limit_deg) if limit_deg else ("0", "360"),
+        "boolean_op": boolean_op,
+        "target_body_index": int(target_body_index),
+        "coplanar_overlap_mm": float(coplanar_overlap_mm),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "create_primitive", "undo": True, "label": f"Create {shape}", "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_extrude_profile(
+    segments: list[dict],
+    plane: str = "XY",
+    origin: list[float] | None = None,
+    direction: str = "",
+    start_mm: float = 0.0,
+    end_mm: float = 10.0,
+    through_all: bool = False,
+    boolean_op: str = "create",
+    target_body_index: int = 0,
+) -> str:
+    """True-curve closed profile extrude/cut block: accepts exact LINE/ARC/CIRCLE segments (including nx_dxf_read_curves output) with optional through_all cut & live verification."""
+    params = {
+        "segments": segments,
+        "plane": plane,
+        "origin": [float(x) for x in origin] if origin else None,
+        "direction": direction or None,
+        "start_mm": float(start_mm),
+        "end_mm": float(end_mm),
+        "through_all": bool(through_all),
+        "boolean_op": boolean_op,
+        "target_body_index": int(target_body_index),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "extrude_profile", "undo": True, "label": f"Extrude {boolean_op}", "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_drill_holes(
+    diameter: float,
+    points: list[list[float]] | None = None,
+    grid: dict | None = None,
+    bolt_circle: dict | None = None,
+    axis: str = "-Z",
+    depth: float = 0.0,
+    through_all: bool = False,
+    counterbore: dict | None = None,
+    target_body_index: int = 0,
+) -> str:
+    """Batch hole/counterbore drilling block: accepts explicit points, rectangular grid, or circular PCD bolt_circle and verifies hole cylinder radii."""
+    params = {
+        "diameter": float(diameter),
+        "points": points,
+        "grid": grid,
+        "bolt_circle": bolt_circle,
+        "axis": axis,
+        "depth": float(depth),
+        "through_all": bool(through_all),
+        "counterbore": counterbore,
+        "target_body_index": int(target_body_index),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "drill_holes", "undo": True, "label": "Drill Holes", "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_modify_features(
+    action: str,
+    body_index: int = 0,
+    edge_selector: str = "all_top_edges",
+    value_mm: float | None = None,
+    distance2_mm: float | None = None,
+    bbox_region: list[float] | None = None,
+    radius_range: list[float] | None = None,
+    expressions: dict | None = None,
+    boolean_op: str = "unite",
+    target_body_index: int = 0,
+    tool_body_indices: list[int] | None = None,
+) -> str:
+    """Semantic refinement block: edge_chamfer / edge_blend via geometric edge selectors (all_top_edges, all_bottom_edges, vertical_edges, circular_edges, bbox_edges, all_edges), batch edit_expressions + DoUpdate, or multi-body boolean."""
+    params = {
+        "action": action,
+        "body_index": int(body_index),
+        "edge_selector": edge_selector,
+        "value_mm": float(value_mm) if value_mm is not None else None,
+        "distance2_mm": float(distance2_mm) if distance2_mm is not None else None,
+        "bbox_region": [float(x) for x in bbox_region] if bbox_region else None,
+        "radius_range": [float(x) for x in radius_range] if radius_range else None,
+        "expressions": expressions,
+        "boolean_op": boolean_op,
+        "target_body_index": int(target_body_index),
+        "tool_body_indices": [int(x) for x in tool_body_indices] if tool_body_indices else None,
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "modify_features", "undo": True, "label": f"Modify {action}", "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_place_or_move_component(
+    mode: str = "move",
+    component_name: str = "",
+    part_path: str = "",
+    origin: list[float] | None = None,
+    euler_deg: list[float] | None = None,
+    reference_set: str = "Entire Part",
+    delta_xyz: list[float] | None = None,
+    rotate_axis: str = "",
+    rotate_deg: float = 0.0,
+    rotate_pivot: list[float] | None = None,
+    check_clearance_with: str = "",
+) -> str:
+    """Assembly placement/positioning block: add a child part OR translate & rotate an existing component/occurrence_path around an arbitrary pivot point, with optional immediate clearance/clash check."""
+    params = {
+        "mode": mode,
+        "component_name": component_name or None,
+        "part_path": part_path or None,
+        "origin": [float(x) for x in origin] if origin else [0.0, 0.0, 0.0],
+        "euler_deg": [float(x) for x in euler_deg] if euler_deg else [0.0, 0.0, 0.0],
+        "reference_set": reference_set,
+        "delta_xyz": [float(x) for x in delta_xyz] if delta_xyz else [0.0, 0.0, 0.0],
+        "rotate_axis": rotate_axis or None,
+        "rotate_deg": float(rotate_deg),
+        "rotate_pivot": [float(x) for x in rotate_pivot] if rotate_pivot else None,
+        "check_clearance_with": check_clearance_with or None,
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "place_or_move_component", "undo": True, "label": f"Component {mode}", "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
 def nx_set_fine_display(part_leaf: str = "", shaded_tol: float = 0.02, adv_vis_tol: float = 0.02) -> str:
     """Tighten display facet chord tolerance and regenerate facets so circular profiles never look polygonal."""
     params = {
