@@ -81,14 +81,15 @@ def nx_exec_python(
     undo: bool = True,
     rollback_on_error: bool = True,
     args_json: str = "{}",
+    timeout_sec: float = 95.0,
 ) -> str:
     """Execute precision NXOpen / NXOpen.UF Python code directly inside the live Siemens NX UI main thread.
 
     Pre-bound variables inside code:
       - NXOpen, session / theSession, uf / theUfSession, nxp (nx_precision_lib), safety_guard
       - args (parsed from args_json), set `result = ...` to return structured data.
-    Direct Save/SaveAs/SaveAll/CloseAll and .prt deletes are blocked; use nxp.safe_save / nxp.safe_save_as.
-    Automatically pushes a Redo-capable NX UndoMark (unless undo=False) and rolls back partial edits on error.
+    Direct Save/SaveAs/SaveAll/Close/CloseAll and non-temp .prt file writes/deletes are blocked.
+    Automatically pushes an NX UndoMark (unless undo=False) and rolls back partial edits on error.
     """
     parsed_args = json.loads(args_json) if args_json.strip() else {}
     return json.dumps(
@@ -100,7 +101,8 @@ def nx_exec_python(
                 "label": undo_label,
                 "undo": bool(undo),
                 "rollback_on_error": bool(rollback_on_error),
-            }
+            },
+            timeout_sec=max(1.0, float(timeout_sec)),
         ),
         ensure_ascii=False,
         indent=2,
@@ -165,7 +167,12 @@ def nx_set_fine_display(part_leaf: str = "", shaded_tol: float = 0.02, adv_vis_t
 
 
 @mcp.tool()
-def nx_import_step_flat(step_path: str, out_prt_path: str, allow_overwrite: bool = False) -> str:
+def nx_import_step_flat(
+    step_path: str,
+    out_prt_path: str,
+    allow_overwrite: bool = False,
+    timeout_sec: float = 180.0,
+) -> str:
     """Import AP203/AP214/AP242 STEP and flatten via Parasolid .x_t into a single .prt with colors & automatic backup guard."""
     params = {
         "step_path": step_path,
@@ -173,7 +180,10 @@ def nx_import_step_flat(step_path: str, out_prt_path: str, allow_overwrite: bool
         "allow_overwrite": bool(allow_overwrite),
     }
     return json.dumps(
-        _send_bridge_request({"action": "import_step_flat", "undo": True, "label": "Import STEP Flat", "params": params}),
+        _send_bridge_request(
+            {"action": "import_step_flat", "undo": True, "label": "Import STEP Flat", "params": params},
+            timeout_sec=max(1.0, float(timeout_sec)),
+        ),
         ensure_ascii=False,
         indent=2,
     )
@@ -184,16 +194,18 @@ def nx_safe_save(
     save_work_only: bool = True,
     create_backup: bool = True,
     save_modified_children: bool = False,
+    allow_overwrite_manual_disk_edits: bool = False,
 ) -> str:
     """Safely save open NX part(s) after snapping _nxmcp_backups/ and recording manifest fingerprints.
 
-    When save_work_only=True and save_modified_children=False, uses SaveComponents.FalseValue
-    so modified child parts are never silently overwritten on disk without backup.
+    When save_work_only=True and save_modified_children=False, uses SaveComponents.FalseValue.
+    Refuses to overwrite HAND_EDITED_ON_DISK parts unless allow_overwrite_manual_disk_edits=True.
     """
     params = {
         "save_work_only": bool(save_work_only),
         "create_backup": bool(create_backup),
         "save_modified_children": bool(save_modified_children),
+        "allow_overwrite_manual_disk_edits": bool(allow_overwrite_manual_disk_edits),
     }
     return json.dumps(
         _send_bridge_request({"action": "safe_save", "undo": False, "params": params}),
@@ -244,15 +256,31 @@ def nx_list_backups(path: str) -> str:
 
 
 @mcp.tool()
-def nx_restore_backup(backup_path: str, target_prt_path: str, confirm_restore: bool = False) -> str:
-    """Restore a .prt from _nxmcp_backups/ after checking unsaved NX session state and snapping a pre_restore backup."""
+def nx_restore_backup(
+    backup_path: str,
+    target_prt_path: str,
+    confirm_restore: bool = False,
+    reopen_in_nx: bool = True,
+) -> str:
+    """Restore a .prt from _nxmcp_backups/ after checking unsaved NX edits, snapping a pre_restore backup, and reopening in NX."""
     params = {
         "backup_path": backup_path,
         "target_prt_path": target_prt_path,
         "confirm_restore": bool(confirm_restore),
+        "reopen_in_nx": bool(reopen_in_nx),
     }
     return json.dumps(
         _send_bridge_request({"action": "restore_backup", "undo": False, "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_set_directory_lock(target_dir: str, locked: bool = True, note: str = "") -> str:
+    """Offline tool: set or remove .nxmcp_lock.json protection on a project CAD folder to guard against unapproved rebuilds."""
+    return json.dumps(
+        safety_guard.set_directory_lock(target_dir=target_dir, locked=bool(locked), note=note),
         ensure_ascii=False,
         indent=2,
     )

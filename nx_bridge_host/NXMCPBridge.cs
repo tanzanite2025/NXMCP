@@ -29,6 +29,11 @@ namespace NXMCP
             public Session.UndoMarkId MarkId;
             public string MarkName;
             public string RequestJson;
+            public string DisplayPartPath;
+            public string DisplayPartLeaf;
+            public string WorkPartPath;
+            public string WorkPartLeaf;
+            public int ExpectedPostUndoTopMarkId;
         }
 
         private static readonly List<UndoHistoryEntry> _historyStack = new List<UndoHistoryEntry>();
@@ -93,6 +98,8 @@ namespace NXMCP
                     try { _listener.Stop(); } catch { }
                     _listener = null;
                 }
+                _historyStack.Clear();
+                _redoStack.Clear();
             }
             return 0;
         }
@@ -330,6 +337,54 @@ namespace NXMCP
             return outList;
         }
 
+        private static int GetNewestVisibleMarkId(Session session)
+        {
+            List<Dictionary<string, object>> marks = GetOrderedVisibleUndoMarks(session);
+            return marks.Count > 0 ? (int)marks[0]["mark_id"] : -1;
+        }
+
+        private static void PruneStaleHistory(Session session)
+        {
+            List<Dictionary<string, object>> marks = GetOrderedVisibleUndoMarks(session);
+            HashSet<int> liveIds = new HashSet<int>();
+            for (int i = 0; i < marks.Count; i++)
+            {
+                liveIds.Add((int)marks[i]["mark_id"]);
+            }
+            for (int h = _historyStack.Count - 1; h >= 0; h--)
+            {
+                if (!liveIds.Contains((int)_historyStack[h].MarkId))
+                {
+                    _historyStack.RemoveAt(h);
+                }
+            }
+        }
+
+        private static BasePart FindLoadedPart(Session session, string fullPath, string leaf)
+        {
+            foreach (BasePart p in session.Parts)
+            {
+                string pPath = "";
+                try { pPath = p.FullPath ?? ""; } catch { pPath = ""; }
+                if (!string.IsNullOrEmpty(fullPath) && !string.IsNullOrEmpty(pPath) &&
+                    string.Equals(Path.GetFullPath(pPath), Path.GetFullPath(fullPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    return p;
+                }
+            }
+            if (!string.IsNullOrEmpty(leaf))
+            {
+                foreach (BasePart p in session.Parts)
+                {
+                    if (string.Equals(p.Leaf, leaf, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return p;
+                    }
+                }
+            }
+            return null;
+        }
+
         private static Dictionary<string, object> GetWorkBodyStats(Session session)
         {
             BasePart work = session.Parts.Work;
@@ -373,6 +428,7 @@ namespace NXMCP
 
             if (action == "undo_steps")
             {
+                PruneStaleHistory(session);
                 int steps = 1;
                 if (paramDict.ContainsKey("steps")) steps = Convert.ToInt32(paramDict["steps"]);
                 if (steps < 1) throw new ArgumentException("[CRITICAL] undo steps must be >= 1");
@@ -450,11 +506,13 @@ namespace NXMCP
 
             if (action == "redo_steps")
             {
+                PruneStaleHistory(session);
                 int steps = 1;
                 if (paramDict.ContainsKey("steps")) steps = Convert.ToInt32(paramDict["steps"]);
                 if (steps < 1) throw new ArgumentException("[CRITICAL] redo steps must be >= 1");
 
                 List<string> redoneLabels = new List<string>();
+                List<string> switchedWorkParts = new List<string>();
                 if (_redoStack.Count >= steps)
                 {
                     _isReplayingRedo = true;
@@ -462,7 +520,52 @@ namespace NXMCP
                     {
                         for (int i = 0; i < steps; i++)
                         {
+                            UndoHistoryEntry topEntry = _redoStack.Peek();
+                            int currentTopId = GetNewestVisibleMarkId(session);
+                            if (currentTopId != topEntry.ExpectedPostUndoTopMarkId)
+                            {
+                                _redoStack.Clear();
+                                throw new InvalidOperationException(
+                                    "[CRITICAL] Cannot redo '" + topEntry.MarkName +
+                                    "': NX Undo timeline changed externally in GUI since it was undone (expected top mark id " +
+                                    topEntry.ExpectedPostUndoTopMarkId + ", found " + currentTopId + "). Stale redo stack cleared.");
+                            }
+
                             UndoHistoryEntry entry = _redoStack.Pop();
+                            if (!string.IsNullOrEmpty(entry.DisplayPartLeaf))
+                            {
+                                BasePart curDisp = session.Parts.Display;
+                                BasePart targetDisp = FindLoadedPart(session, entry.DisplayPartPath, entry.DisplayPartLeaf);
+                                if (targetDisp == null)
+                                {
+                                    throw new InvalidOperationException(
+                                        "[CRITICAL] Cannot redo '" + entry.MarkName + "': original DisplayPart '" +
+                                        entry.DisplayPartLeaf + "' is no longer loaded in NX session.");
+                                }
+                                if (curDisp != targetDisp)
+                                {
+                                    PartLoadStatus pls;
+                                    session.Parts.SetDisplay(targetDisp, false, false, out pls);
+                                    if (pls != null) pls.Dispose();
+                                }
+                            }
+                            if (!string.IsNullOrEmpty(entry.WorkPartLeaf))
+                            {
+                                BasePart curWork = session.Parts.Work;
+                                BasePart targetWork = FindLoadedPart(session, entry.WorkPartPath, entry.WorkPartLeaf);
+                                if (targetWork == null)
+                                {
+                                    throw new InvalidOperationException(
+                                        "[CRITICAL] Cannot redo '" + entry.MarkName + "': original WorkPart '" +
+                                        entry.WorkPartLeaf + "' is no longer loaded in NX session.");
+                                }
+                                if (curWork != targetWork)
+                                {
+                                    session.Parts.SetWork(targetWork);
+                                    switchedWorkParts.Add(targetWork.Leaf);
+                                }
+                            }
+
                             Dictionary<string, object> replayReq = serializer.Deserialize<Dictionary<string, object>>(entry.RequestJson);
                             string replayJson = ExecuteOnMainThread(replayReq);
                             Dictionary<string, object> replayResp = serializer.Deserialize<Dictionary<string, object>>(replayJson);
@@ -495,6 +598,7 @@ namespace NXMCP
                 Dictionary<string, object> data = GetWorkBodyStats(session);
                 data["redone_count"] = steps;
                 data["redone_marks"] = redoneLabels;
+                data["switched_work_parts"] = switchedWorkParts;
                 data["redo_stack_count"] = _redoStack.Count;
                 data["after_count"] = afterMarks.Count;
                 data["marks"] = afterMarks;
@@ -539,8 +643,27 @@ namespace NXMCP
                 }
                 string cleanReqJson = serializer.Serialize(req);
                 string label = req.ContainsKey("label") && req["label"] != null ? req["label"].ToString() : "NXMCP Action";
+                int prevTopMarkId = -1;
+                string dispPath = "";
+                string dispLeaf = "";
+                string workPath = "";
+                string workLeaf = "";
                 if (useUndo)
                 {
+                    PruneStaleHistory(session);
+                    prevTopMarkId = GetNewestVisibleMarkId(session);
+                    BasePart dp = session.Parts.Display;
+                    if (dp != null)
+                    {
+                        dispLeaf = dp.Leaf ?? "";
+                        try { dispPath = dp.FullPath ?? ""; } catch { dispPath = ""; }
+                    }
+                    BasePart wp = session.Parts.Work;
+                    if (wp != null)
+                    {
+                        workLeaf = wp.Leaf ?? "";
+                        try { workPath = wp.FullPath ?? ""; } catch { workPath = ""; }
+                    }
                     session.EnableRedo(true);
                     markId = session.SetUndoMark(Session.MarkVisibility.Visible, "NXMCP: " + label);
                     undoSet = true;
@@ -596,7 +719,12 @@ namespace NXMCP
                     {
                         MarkId = markId,
                         MarkName = "NXMCP: " + label,
-                        RequestJson = cleanReqJson
+                        RequestJson = cleanReqJson,
+                        DisplayPartPath = dispPath,
+                        DisplayPartLeaf = dispLeaf,
+                        WorkPartPath = workPath,
+                        WorkPartLeaf = workLeaf,
+                        ExpectedPostUndoTopMarkId = prevTopMarkId
                     });
                     if (_historyStack.Count > 200)
                     {

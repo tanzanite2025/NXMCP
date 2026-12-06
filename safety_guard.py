@@ -8,6 +8,52 @@ import shutil
 
 
 MANIFEST_FILENAME = ".nxmcp_manifest.json"
+LOCK_FILENAME = ".nxmcp_lock.json"
+
+
+def get_directory_lock(target_dir):
+    """Check target_dir and ancestor directories for an active .nxmcp_lock.json protection lock."""
+    abs_dir = os.path.abspath(target_dir)
+    if os.path.isfile(abs_dir):
+        abs_dir = os.path.dirname(abs_dir)
+    cur = abs_dir
+    while True:
+        candidate = os.path.join(cur, LOCK_FILENAME)
+        if os.path.isfile(candidate):
+            with open(candidate, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"[CRITICAL] Corrupted lock file: {candidate}")
+            if data.get("locked", True):
+                return {"locked": True, "lock_file": candidate, "data": data}
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return {"locked": False, "lock_file": None, "data": None}
+
+
+def set_directory_lock(target_dir, locked=True, note=""):
+    """Enable or remove a persistent rebuild-protection lock (.nxmcp_lock.json) on target_dir."""
+    if not target_dir:
+        raise ValueError("[CRITICAL] set_directory_lock requires target_dir")
+    abs_dir = os.path.abspath(target_dir)
+    os.makedirs(abs_dir, exist_ok=True)
+    lock_file = os.path.join(abs_dir, LOCK_FILENAME)
+    if locked:
+        payload = {
+            "locked": True,
+            "target_dir": abs_dir,
+            "note": str(note or "Protected CAD directory"),
+            "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        }
+        with open(lock_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return {"locked": True, "lock_file": lock_file, "data": payload}
+    existed = os.path.exists(lock_file)
+    if existed:
+        os.remove(lock_file)
+    return {"locked": False, "lock_file": lock_file, "removed_existing": existed}
 
 
 def _file_fingerprint(abs_path):
@@ -269,8 +315,15 @@ def _find_open_part_by_path(session, abs_path):
     return None
 
 
-def restore_backup(backup_path, target_prt_path, session=None, confirm_restore=False, backup_subdir="_nxmcp_backups"):
-    """Safely restore a backup snapshot over target_prt_path after snapping a pre_restore backup."""
+def restore_backup(
+    backup_path,
+    target_prt_path,
+    session=None,
+    confirm_restore=False,
+    reopen_in_nx=True,
+    backup_subdir="_nxmcp_backups",
+):
+    """Safely restore a backup snapshot over target_prt_path and optionally reopen the open NX part in-session."""
     if not confirm_restore:
         raise RuntimeError(
             "[CRITICAL] Refusing to overwrite target part from backup without confirm_restore=True."
@@ -297,15 +350,40 @@ def restore_backup(backup_path, target_prt_path, session=None, confirm_restore=F
         raise RuntimeError(f"[CRITICAL] Restore verification size mismatch: {abs_backup} -> {abs_target}")
 
     record_manifest_write(abs_target, source_action="restore_backup", backup_subdir=backup_subdir)
+
+    reopened = False
+    if reopen_in_nx and session is not None and open_part is not None:
+        import NXOpen
+
+        work_before = session.Parts.Work
+        was_work = work_before is not None and os.path.normcase(os.path.abspath(work_before.FullPath)) == os.path.normcase(abs_target)
+        res = open_part.Reopen(
+            NXOpen.BasePart.CloseWholeTree.FalseValue,
+            NXOpen.BasePart.CloseModified.CloseModified,
+            None,
+        )
+        reloaded_part = res[0] if isinstance(res, tuple) else res
+        reopen_report = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+        if reopen_report is not None and hasattr(reopen_report, "Dispose"):
+            reopen_report.Dispose()
+        if was_work and reloaded_part is not None:
+            session.Parts.SetWork(reloaded_part)
+        reopened = True
+
     return {
         "restored_to": abs_target,
         "from_backup": abs_backup,
         "pre_restore_backup": pre_restore_backup,
         "open_in_session": open_part is not None,
+        "reopened_in_nx": reopened,
         "note": (
-            "Part is currently open in NX session; close & reopen it (or Reopen) in NX to view restored disk contents."
-            if open_part is not None
-            else "Restored cleanly on disk."
+            "Part reopened in live NX session."
+            if reopened
+            else (
+                "Part is open in NX session; pass reopen_in_nx=True or reopen manually in NX."
+                if open_part is not None
+                else "Restored cleanly on disk."
+            )
         ),
     }
 
@@ -373,12 +451,18 @@ def preflight_rebuild(target_dir, session=None, create_full_snapshot=True, tag="
             if full and os.path.normcase(full).startswith(norm_dir + os.sep):
                 open_parts_in_target_dir.append({"leaf": leaf, "full_path": full, "is_modified": is_mod})
 
+    lock_info = get_directory_lock(abs_dir)
     edit_scan = inspect_manual_edits(abs_dir)
     snapshot_info = None
     if create_full_snapshot and edit_scan["total_prt_count"] > 0:
         snapshot_info = snapshot_directory(abs_dir, tag=tag)
 
     blocking_reasons = []
+    if lock_info["locked"]:
+        note = (lock_info.get("data") or {}).get("note", "")
+        blocking_reasons.append(
+            f"Directory is protected by rebuild lock ({lock_info['lock_file']}): {note}"
+        )
     if modified_in_session:
         blocking_reasons.append(
             f"Session has {len(modified_in_session)} unsaved IsModified part(s): "
@@ -400,7 +484,9 @@ def preflight_rebuild(target_dir, session=None, create_full_snapshot=True, tag="
     return {
         "target_dir": abs_dir,
         "blocked": bool(blocking_reasons),
-        "requires_user_confirmation": edit_scan["total_prt_count"] > 0 or bool(modified_in_session),
+        "protected_locked": bool(lock_info["locked"]),
+        "lock_info": lock_info,
+        "requires_user_confirmation": edit_scan["total_prt_count"] > 0 or bool(modified_in_session) or bool(lock_info["locked"]),
         "blocking_reasons": blocking_reasons,
         "modified_in_session": modified_in_session,
         "open_parts_in_target_dir": open_parts_in_target_dir,

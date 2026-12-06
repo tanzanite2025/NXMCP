@@ -15,19 +15,20 @@ Never escalate to a heavier level than needed. Rebuilding an entire directory wh
 | **L1: Parametric / Dimension Edit (Default First Choice)** | Only dimensions, offsets, hole diameters, or strokes changed and features/expressions exist. | Edit `Expressions` + `Update.DoUpdate` via `nx_exec_python` → `nx_inspect_geometry` → `nx_safe_save`. | Do NOT delete & recreate features; do NOT regenerate `.prt` files. |
 | **L2: Single-Part Feature Edit** | Modifying geometry, ribs, holes, or brackets in 1 or a few specific `.prt` files. | Check `nx_get_session_state` → switch `WorkPart` to that single `.prt` → edit with `undo=True` → inspect/screenshot → `nx_safe_save(save_work_only=True)`. | Do NOT touch unrelated `.prt` files; do NOT run whole-assembly build scripts. |
 | **L3: Assembly Positioning / Component Swap** | Rotating/moving components (e.g. 45° pose), suppressing or swapping standard parts (`MGN12`, motors). | Edit positioning/components in the top assembly only → `nx_safe_save(save_work_only=True)` (`SaveComponents.FalseValue`). | Do NOT re-export or overwrite child component `.prt` files. |
-| **L4: Full-Assembly / Multi-Part Rebuild (Locked Gate)** | ONLY when ① building a new parametric assembly in an empty folder, OR ② user explicitly approves a full structural rebuild. | **MUST** run `nx_preflight_rebuild(target_dir)` first → if `blocked=True` (unsaved `IsModified` parts, `HAND_EDITED_ON_DISK`, or existing `.prt`s), STOP and obtain explicit user approval after full snapshot. | Never call raw `SaveAs` / `Parts.CloseAll` / `.prt` deletion; never overwrite existing `.prt`s silently. |
+| **L4: Full-Assembly / Multi-Part Rebuild (Locked Gate)** | ONLY when ① building a new parametric assembly in an empty folder, OR ② user explicitly approves a full structural rebuild. | **MUST** run `nx_preflight_rebuild(target_dir)` first → if `blocked=True` (`protected_locked`, unsaved `IsModified` parts, `HAND_EDITED_ON_DISK`, or existing `.prt`s), STOP and obtain explicit user approval after full snapshot. | Never call raw `SaveAs` / `Parts.CloseAll` / `.Close` / `.prt` deletion, and NEVER bypass `NXMCP` via standalone terminal `run_journal.exe` scripts to overwrite `.prt` folders. |
 
 ---
 
 ## 2. Save, Undo ("上一步"), Redo ("下一步") & Backup Recovery Rules
 1. **Inspect First**: Always call `nx_get_session_state` before touching any part. Notice any part with `is_modified: true` (the user may have unsaved manual GUI edits in progress!).
 2. **Atomic Undo / Redo**:
-   - All geometry edits via `nx_exec_python` automatically set an `NXMCP:` Undo mark and auto-roll back via `UndoToMark` if the script throws an exception.
-   - `nx_list_undo_marks`, `nx_undo`, and `nx_redo` run natively on the main thread: `nx_redo` replays undone `NXMCP` steps deterministically even if you inspected geometry or took screenshots after `nx_undo`, and falls back to `Session.Redo()` for manual marks.
+   - All geometry edits via `nx_exec_python` automatically set an `NXMCP:` Undo mark, snapshot `DisplayPart + WorkPart + UndoMark` anchors, and auto-roll back via `UndoToMark` if the script throws an exception.
+   - `nx_list_undo_marks`, `nx_undo`, and `nx_redo` run natively on the main thread: `nx_redo` automatically restores the step's original `DisplayPart/WorkPart` (unless NX Undo timeline changed externally in GUI since undo, in which case it rejects stale replay instead of corrupting the wrong state), and falls back to `Session.Redo()` for manual marks.
    - `nx_undo` blocks crossing manual NX user marks by default (`allow_undo_user_marks=False`)—never override that without explicit user instruction.
-3. **Safe Save & Recovery**:
-   - `nx_safe_save(save_work_only=True)` uses `SaveComponents.FalseValue` so modified child `.prt` files are never silently overwritten without `_nxmcp_backups/` snapshots. To save modified children too, pass `save_modified_children=True` or `save_work_only=False` (each modified `.prt` is individually snapshotted first).
-   - Use `nx_list_backups(path)` + `nx_restore_backup(backup_path, target_prt_path, confirm_restore=True)` to recover prior saved versions cleanly.
+3. **Safe Save, Directory Lock & Recovery**:
+   - `nx_safe_save(save_work_only=True)` uses `SaveComponents.FalseValue` so modified child `.prt` files are never silently overwritten without `_nxmcp_backups/` snapshots, and refuses `HAND_EDITED_ON_DISK` files unless `allow_overwrite_manual_disk_edits=True`.
+   - Use `nx_set_directory_lock(target_dir, locked=True, note=...)` to protect critical project folders (inherited by subdirectories).
+   - Use `nx_list_backups(path)` + `nx_restore_backup(backup_path, target_prt_path, confirm_restore=True, reopen_in_nx=True)` to recover prior saved versions and reload open parts via `BasePart.Reopen`.
 4. **No Multi-Version Clutter**: Never scatter `v1 / v2 / v3 / fixed` `.prt` files across the user's project root. Keep intermediate debug files or screenshots in temporary folders unless delivering them.
 
 ---

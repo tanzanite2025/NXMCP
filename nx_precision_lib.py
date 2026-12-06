@@ -650,17 +650,28 @@ def _check_part_save_status(save_status):
         if n_unsaved > 0:
             details = []
             for i in range(n_unsaved):
-                details.append(f"{save_status.GetPart(i)} (status={save_status.GetStatus(i)})")
+                part_ref = save_status.GetPart(i)
+                part_label = getattr(part_ref, "Leaf", str(part_ref))
+                code = save_status.GetStatus(i)
+                hint = " (disk .prt modified externally since NX loaded it)" if str(code) == "3855022" else ""
+                details.append(f"{part_label} (status={code}{hint})")
             raise RuntimeError("[CRITICAL] NX failed to save part(s): " + "; ".join(details))
     finally:
         save_status.Dispose()
 
 
-def safe_save(session, save_work_only=True, create_backup=True, save_modified_children=False):
+def safe_save(
+    session,
+    save_work_only=True,
+    create_backup=True,
+    save_modified_children=False,
+    allow_overwrite_manual_disk_edits=False,
+):
     """Backup existing on-disk .prt files into _nxmcp_backups/ before saving active NX changes.
 
     When save_work_only=True and save_modified_children=False, saves ONLY the WorkPart
     with SaveComponents.FalseValue so modified child components are never silently overwritten without backup.
+    Refuses with [CRITICAL] if any target file has HAND_EDITED_ON_DISK unless allow_overwrite_manual_disk_edits=True.
     """
     _require_nx()
     work = session.Parts.Work
@@ -709,12 +720,19 @@ def safe_save(session, save_work_only=True, create_backup=True, save_modified_ch
             scan = safety_guard.inspect_manual_edits(full_path)
             if scan["items"]:
                 st_label = scan["items"][0]["status"]
+                if st_label == "HAND_EDITED_ON_DISK" and not allow_overwrite_manual_disk_edits:
+                    raise RuntimeError(
+                        f"[CRITICAL] Refusing to overwrite manually edited disk file '{p.Leaf}' ({full_path}). "
+                        "The .prt changed on disk since NXMCP's last save. "
+                        "Inspect/backup first or pass allow_overwrite_manual_disk_edits=True intentionally."
+                    )
                 if st_label in ("HAND_EDITED_ON_DISK", "UNTRACKED_EXISTING"):
                     manual_edit_warnings.append({"part": p.Leaf, "path": full_path, "status": st_label})
-            if create_backup:
-                bpath = safety_guard.snapshot_backup(full_path, tag="save")
-                if bpath:
-                    backups.append({"part": p.Leaf, "backup": bpath})
+    for p, full_path in target_entries:
+        if os.path.exists(full_path) and create_backup:
+            bpath = safety_guard.snapshot_backup(full_path, tag="save")
+            if bpath:
+                backups.append({"part": p.Leaf, "backup": bpath})
 
     saved = []
     for p, full_path in target_entries:
