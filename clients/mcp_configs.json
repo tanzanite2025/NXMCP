@@ -1,0 +1,17 @@
+{
+  "antigravity_and_claude_and_cursor_mcpServers": {
+    "nxmcp": {
+      "command": "<YOUR_PYTHON_EXE>",
+      "args": [
+        "<YOUR_NXMCP_DIR>\\server.py"
+      ],
+      "env": {
+        "UGII_BASE_DIR": "E:\\Program Files\\Siemens\\NX2312",
+        "UGII_LANG": "simpl_chinese",
+        "NXMCP_HOST": "127.0.0.1",
+        "NXMCP_PORT": "18312"
+      }
+    }
+  },
+  "codex_config_toml_snippet": "[mcp_servers.nxmcp]\ncommand = \"<YOUR_PYTHON_EXE>\"\nargs = [\"<YOUR_NXMCP_DIR>\\\\server.py\"]\n\n[mcp_servers.nxmcp.env]\nUGII_BASE_DIR = \"E:\\\\Program Files\\\\Siemens\\\\NX2312\"\nUGII_LANG = \"simpl_chinese\"\nNXMCP_HOST = \"127.0.0.1\"\nNXMCP_PORT = \"18312\"\n"
+}

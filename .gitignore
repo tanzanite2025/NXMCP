@@ -1,0 +1,27 @@
+# Python & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.cache/
+.pytest_cache/
+
+# Compiled NXOpen .NET Bridge binaries (rebuild locally via nx_bridge_host/build_bridge.ps1)
+*.dll
+*.pdb
+*.exe
+
+# NXCAD runtime backups, manifests & user CAD models
+_nxmcp_backups/
+.nxmcp_manifest.json
+*.prt
+*.x_t
+*.step
+*.stp
+*.dxf
+*.syslog
+
+# OS & Editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
+*.log

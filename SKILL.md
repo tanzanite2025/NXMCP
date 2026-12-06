@@ -1,0 +1,47 @@
+---
+name: nxmcp-precision-cad
+description: >-
+  Rules and precision workflows for operating Siemens NX (NX 2312+) through the live NXMCP server.
+  Follow whenever inspecting parts, modifying NX assemblies, converting DXF/STEP, undoing/saving, or running nx_exec_python.
+---
+
+# NXMCP Precision CAD Rules & Pitfall Playbook
+
+## 1. Decision Matrix: Incremental Edit vs. Whole-Model Rebuild (Strict L1 → L4)
+Never escalate to a heavier level than needed. Rebuilding an entire directory when a local edit suffices is strictly forbidden.
+
+| Level | When to Use | Required NXMCP Workflow | Strictly Forbidden |
+| :--- | :--- | :--- | :--- |
+| **L1: Parametric / Dimension Edit (Default First Choice)** | Only dimensions, offsets, hole diameters, or strokes changed and features/expressions exist. | Edit `Expressions` + `Update.DoUpdate` via `nx_exec_python` → `nx_inspect_geometry` → `nx_safe_save`. | Do NOT delete & recreate features; do NOT regenerate `.prt` files. |
+| **L2: Single-Part Feature Edit** | Modifying geometry, ribs, holes, or brackets in 1 or a few specific `.prt` files. | Check `nx_get_session_state` → switch `WorkPart` to that single `.prt` → edit with `undo=True` → inspect/screenshot → `nx_safe_save(save_work_only=True)`. | Do NOT touch unrelated `.prt` files; do NOT run whole-assembly build scripts. |
+| **L3: Assembly Positioning / Component Swap** | Rotating/moving components (e.g. 45° pose), suppressing or swapping standard parts (`MGN12`, motors). | Edit positioning/components in the top assembly only → `nx_safe_save(save_work_only=True)` (`SaveComponents.FalseValue`). | Do NOT re-export or overwrite child component `.prt` files. |
+| **L4: Full-Assembly / Multi-Part Rebuild (Locked Gate)** | ONLY when ① building a new parametric assembly in an empty folder, OR ② user explicitly approves a full structural rebuild. | **MUST** run `nx_preflight_rebuild(target_dir)` first → if `blocked=True` (unsaved `IsModified` parts, `HAND_EDITED_ON_DISK`, or existing `.prt`s), STOP and obtain explicit user approval after full snapshot. | Never call raw `SaveAs` / `Parts.CloseAll` / `.prt` deletion; never overwrite existing `.prt`s silently. |
+
+---
+
+## 2. Save, Undo ("上一步"), Redo ("下一步") & Backup Recovery Rules
+1. **Inspect First**: Always call `nx_get_session_state` before touching any part. Notice any part with `is_modified: true` (the user may have unsaved manual GUI edits in progress!).
+2. **Atomic Undo / Redo**:
+   - All geometry edits via `nx_exec_python` automatically set an `NXMCP:` Undo mark and auto-roll back via `UndoToMark` if the script throws an exception.
+   - `nx_list_undo_marks`, `nx_undo`, and `nx_redo` run natively on the main thread: `nx_redo` replays undone `NXMCP` steps deterministically even if you inspected geometry or took screenshots after `nx_undo`, and falls back to `Session.Redo()` for manual marks.
+   - `nx_undo` blocks crossing manual NX user marks by default (`allow_undo_user_marks=False`)—never override that without explicit user instruction.
+3. **Safe Save & Recovery**:
+   - `nx_safe_save(save_work_only=True)` uses `SaveComponents.FalseValue` so modified child `.prt` files are never silently overwritten without `_nxmcp_backups/` snapshots. To save modified children too, pass `save_modified_children=True` or `save_work_only=False` (each modified `.prt` is individually snapshotted first).
+   - Use `nx_list_backups(path)` + `nx_restore_backup(backup_path, target_prt_path, confirm_restore=True)` to recover prior saved versions cleanly.
+4. **No Multi-Version Clutter**: Never scatter `v1 / v2 / v3 / fixed` `.prt` files across the user's project root. Keep intermediate debug files or screenshots in temporary folders unless delivering them.
+
+---
+
+## 3. Precision CAD & NX 2312 API Rules
+1. **No API Guessing**: Call `nx_lookup_api` first whenever unsure of a class, method signature, enum name, or `NXOpen.UF` return tuple in the installed NX version. Note: in NX Python, C# `UFModl` members are split across `uf.Modeling` (`AskFaceData`, `AskBodyType`, `AskMinimumDist`), `uf.ModlGeneral` (`AskBoundingBox`, `AskBoundingBoxExact`), and `uf.Modl` (`CreateRevolved`, `BooleanBody`), and `FeatureSigns` is `NXOpen.UF.ModlFeatureSigns`.
+2. **Revolve Crashes in NX 2312**: Avoid `RevolveBuilder` on complex closed loops (known native memory crash). Use `nxp.revolve_closed_profile_uf(...)` (`UF.Modl.CreateRevolved` + `UF.Curve.CreateLine/CreateArcThru3pts`) instead.
+3. **True Curves & Fine Display**: Never approximate circles/arcs with polygon chords. Preserve true `ARC/CIRCLE` geometry (`nx_dxf_read_curves` + `nx_inspect_geometry` checking `analytic_radii_mm`) and run `nx_set_fine_display` (`0.02 mm`) so circles do not display faceted.
+4. **Boolean Coplanar Pitfall**: Two touching cylinders/blocks stacked face-to-face often fail `BooleanType.Unite` in NXOpen. Overlap internal joints cleanly (e.g. `1 mm` embedded overlap) while keeping exact external envelope heights.
+5. **STEP Flattening**: External STEP assemblies (AP203/AP214/AP242) must use `nx_import_step_flat` (Parasolid `.x_t` flattening with color preservation) so `SaveAs` never drops component bodies.
+
+---
+
+## 4. Verification Loop ("See & Measure Before Claiming Done")
+After creating or modifying geometry:
+1. Call `nx_inspect_geometry` to verify `solid_count >= 1`, `sheet_count == 0`, exact bounding box / `size_xyz`, `analytic_radii_mm`, and `minimum_distance_mm` / `clash` against mating components.
+2. Call `nx_capture_view` on the open NX window (`Front` / `Right` / `Trimetric`), inspect the exported PNG, and verify visual alignment against user arrows/annotations before reporting completion.
