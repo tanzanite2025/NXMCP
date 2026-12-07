@@ -15,30 +15,11 @@ except ImportError:
 
 
 def _resolve_body_by_index(work, body_index=0):
-    bodies = list(work.Bodies)
-    if not bodies:
-        raise RuntimeError(f"[CRITICAL] Part '{work.Leaf}' contains zero bodies.")
-    idx = int(body_index)
-    if idx < 0 or idx >= len(bodies):
-        raise IndexError(f"[CRITICAL] body_index {idx} out of range [0, {len(bodies) - 1}] in '{work.Leaf}'.")
-    return bodies[idx]
+    return nx_context.resolve_target_body(work, body_index)
 
 
 def _resolve_bodies_by_indices(work, body_indices=None):
-    bodies = list(work.Bodies)
-    if not bodies:
-        raise RuntimeError(f"[CRITICAL] Part '{work.Leaf}' contains zero bodies.")
-    if body_indices is None:
-        return bodies
-    out = []
-    for raw_i in body_indices:
-        idx = int(raw_i)
-        if idx < 0 or idx >= len(bodies):
-            raise IndexError(f"[CRITICAL] body_index {idx} out of range [0, {len(bodies) - 1}] in '{work.Leaf}'.")
-        out.append(bodies[idx])
-    if not out:
-        raise ValueError("[CRITICAL] body_indices cannot be empty.")
-    return out
+    return nx_context.resolve_target_bodies(work, body_indices)
 
 
 def _select_body_faces(uf, body, face_selector):
@@ -330,7 +311,7 @@ def _op_swept(work, params):
 
 
 def _op_offset_surface(uf, work, params):
-    body = _resolve_body_by_index(work, params.get("body_index", 0))
+    body = _resolve_body_by_index(work, params.get("target_body", params.get("body_index", 0)))
     face_selector = params.get("face_selector", "all")
     faces = _select_body_faces(uf, body, face_selector)
     offset_dist = float(params.get("offset_distance", params.get("thickness", 2.0)))
@@ -356,7 +337,7 @@ def _op_offset_surface(uf, work, params):
 
 
 def _op_sew(work, params):
-    body_indices = params.get("body_indices")
+    body_indices = params.get("target_bodies", params.get("body_indices"))
     bodies = _resolve_bodies_by_indices(work, body_indices)
     if len(bodies) < 2:
         raise ValueError(f"[CRITICAL] sew requires at least 2 target/tool bodies, got {len(bodies)}.")
@@ -403,7 +384,7 @@ def _op_sew(work, params):
 
 
 def _op_thicken(uf, work, params):
-    body = _resolve_body_by_index(work, params.get("body_index", 0))
+    body = _resolve_body_by_index(work, params.get("target_body", params.get("body_index", 0)))
     face_selector = params.get("face_selector", "all")
     faces = _select_body_faces(uf, body, face_selector)
     first_off = float(params.get("first_offset", params.get("thickness", 2.0)))
@@ -443,7 +424,7 @@ def _op_thicken(uf, work, params):
 
 
 def _op_shell(uf, work, params):
-    body = _resolve_body_by_index(work, params.get("body_index", 0))
+    body = _resolve_body_by_index(work, params.get("target_body", params.get("body_index", 0)))
     if not body.IsSolidBody:
         raise RuntimeError("[CRITICAL] shell requires a solid body.")
     thickness = float(params.get("thickness", 2.0))
@@ -479,7 +460,7 @@ def _op_shell(uf, work, params):
 
 
 def _op_draft(uf, work, params):
-    body = _resolve_body_by_index(work, params.get("body_index", 0))
+    body = _resolve_body_by_index(work, params.get("target_body", params.get("body_index", 0)))
     if "angle_deg" not in params:
         raise ValueError("[CRITICAL] draft requires 'angle_deg'.")
     angle_deg = float(params["angle_deg"])
@@ -544,7 +525,7 @@ def _resolve_mirror_plane(params):
 
 
 def _op_mirror_body(work, params):
-    body = _resolve_body_by_index(work, params.get("body_index", 0))
+    body = _resolve_body_by_index(work, params.get("target_body", params.get("body_index", 0)))
     origin, normal = _resolve_mirror_plane(params)
     associative = bool(params.get("associative", True))
     unite = bool(params.get("unite", False))
@@ -583,11 +564,83 @@ def _op_mirror_body(work, params):
     return mirrored, f"MirrorBody (origin={origin}, normal={normal})"
 
 
+def _compact_surface_payload(uf, work, focus_body, focus_idx, op, summary, qual):
+    bbox_union, _ = nx_context.merge_aabb(uf, [focus_body.Tag])
+    dims = (
+        [
+            round(bbox_union[3] - bbox_union[0], 4),
+            round(bbox_union[4] - bbox_union[1], 4),
+            round(bbox_union[5] - bbox_union[2], 4),
+        ]
+        if bbox_union
+        else None
+    )
+    all_bodies = list(work.Bodies)
+    topo = qual["topology"]
+    cont = qual["continuity"]
+    defs = qual["surface_defects"]
+
+    compact = {
+        "operation": op,
+        "summary": summary,
+        "work_part": work.Leaf,
+        "total_work_bodies": len(all_bodies),
+        "focus_body_index": focus_idx,
+        "body": {
+            "kind": qual["kind"],
+            "is_watertight": topo["is_watertight"],
+            "size_xyz": dims,
+            "bbox_min_max": bbox_union,
+            "face_count": qual["face_count"],
+            "edge_count": qual["edge_count"],
+        },
+        "quality": {
+            "open_edges": topo["open_edge_count"],
+            "kinked_edges": cont["kinked_shared_edges"],
+            "max_g0_gap_mm": cont["max_g0_gap_mm"],
+            "max_g1_angle_deg": cont["max_g1_angle_deg"],
+        },
+    }
+    bname = getattr(focus_body, "Name", "") or ""
+    if bname:
+        compact["body"]["name"] = bname
+    if cont["intentional_sharp_planar_edges"]:
+        compact["quality"]["sharp_planar_edges"] = cont["intentional_sharp_planar_edges"]
+    if topo["non_manifold_edge_count"]:
+        compact["quality"]["non_manifold_edges"] = topo["non_manifold_edge_count"]
+    if cont["flipped_normal_edge_count"]:
+        compact["quality"]["flipped_normal_edges"] = cont["flipped_normal_edge_count"]
+    if defs["self_intersect_count"]:
+        compact["quality"]["self_intersect_faces"] = defs["self_intersect_count"]
+    if defs["spike_face_count"]:
+        compact["quality"]["spike_faces"] = defs["spike_face_count"]
+    if defs["min_curvature_radius"] is not None:
+        compact["quality"]["min_curvature_radius"] = defs["min_curvature_radius"]
+    if "mass_props" in qual:
+        compact["body"]["volume_mm3"] = qual["mass_props"]["volume_mm3"]
+        compact["body"]["surface_area_mm2"] = qual["mass_props"]["surface_area_mm2"]
+        compact["body"]["centroid_mm"] = qual["mass_props"]["centroid_mm"]
+
+    issues = {}
+    if topo["open_edge_count"] > 0:
+        issues["open_edges"] = topo["open_edges_sample"][:3]
+    if cont["kinked_shared_edges"] > 0:
+        issues["g0_g1_issues"] = cont["g0_g1_issues_sample"][:3]
+    if cont["flipped_normal_edge_count"] > 0:
+        issues["flipped_normals"] = cont["flipped_normal_edges_sample"][:3]
+    if defs["self_intersect_count"] > 0:
+        issues["self_intersections"] = defs["self_intersect_faces"][:3]
+    if issues:
+        compact["issues_sample"] = issues
+    return compact
+
+
 def surface_and_shell_op(
     session,
     uf,
     operation,
     params=None,
+    verify_level="compact",
 ):
     """Unified high-density surface modeling, sewing/thickening, shelling, drafting, and body mirroring tool."""
     nx_context.require_nx()
@@ -595,8 +648,12 @@ def surface_and_shell_op(
     if work is None:
         raise RuntimeError("[CRITICAL] No active WorkPart for nx_surface_and_shell_op.")
 
-    op = str(operation or "").strip().lower()
     p = dict(params or {})
+    lvl = str(p.pop("verify_level", verify_level) or "compact").strip().lower()
+    if lvl not in ("compact", "full"):
+        raise ValueError(f"[CRITICAL] verify_level must be 'compact' or 'full', got: {lvl}")
+
+    op = str(operation or "").strip().lower()
 
     if op == "through_curves":
         focus_body, summary = _op_through_curves(work, p)
@@ -620,16 +677,21 @@ def surface_and_shell_op(
             "Supported: through_curves, swept, offset_surface, sew, thicken, shell, draft, mirror_body."
         )
 
+    nx_context.tag_created_body(focus_body, p.get("body_name"))
     all_bodies = list(work.Bodies)
     focus_idx = all_bodies.index(focus_body) if focus_body in all_bodies else 0
-    geom = nx_building_blocks._verify_work_bodies(session, uf, work, focus_body=focus_body)
     qual = nx_read_tools._inspect_body_surface_quality(
         uf,
         body_idx=focus_idx,
         body_obj=focus_body,
         btag=focus_body.Tag,
         include_mass_props=True,
+        ignore_sharp_planar=(lvl == "compact"),
     )
+    if lvl == "compact":
+        return _compact_surface_payload(uf, work, focus_body, focus_idx, op, summary, qual)
+
+    geom = nx_building_blocks._verify_work_bodies(session, uf, work, focus_body=focus_body, verify_level="full")
     return {
         "operation": op,
         "summary": summary,
@@ -637,3 +699,151 @@ def surface_and_shell_op(
         "verification": geom,
         "surface_quality": qual,
     }
+
+
+def batch_ops(
+    session,
+    uf,
+    ops,
+    stop_on_error=True,
+    verify_level="compact",
+):
+    """Execute a sequence of building-block & surface operations inside 1 bridge call & 1 atomic UndoMark."""
+    nx_context.require_nx()
+    work = session.Parts.Work
+    if work is None:
+        raise RuntimeError("[CRITICAL] No active WorkPart for nx_batch_ops.")
+    if not ops or not isinstance(ops, (list, tuple)):
+        raise ValueError("[CRITICAL] nx_batch_ops requires non-empty 'ops' list.")
+    lvl = str(verify_level or "compact").strip().lower()
+    if lvl not in ("compact", "full"):
+        raise ValueError(f"[CRITICAL] verify_level must be 'compact' or 'full', got: {verify_level}")
+
+    surface_sub_ops = {
+        "through_curves",
+        "swept",
+        "offset_surface",
+        "sew",
+        "thicken",
+        "shell",
+        "draft",
+        "mirror_body",
+    }
+    block_dispatch = {
+        "create_primitive": nx_building_blocks.create_primitive,
+        "extrude_profile": nx_building_blocks.extrude_profile,
+        "drill_holes": nx_building_blocks.drill_holes,
+        "modify_features": nx_building_blocks.modify_features,
+        "place_or_move_component": nx_building_blocks.place_or_move_component,
+    }
+
+    steps_trace = []
+    last_res = None
+    last_body_name = None
+    for idx, raw_step in enumerate(ops):
+        if not isinstance(raw_step, dict):
+            raise ValueError(f"[CRITICAL] Batch step {idx} must be a dict, got {type(raw_step).__name__}.")
+        raw_tool = str(raw_step.get("tool") or raw_step.get("op") or raw_step.get("operation") or "").strip().lower()
+        norm_tool = raw_tool[3:] if raw_tool.startswith("nx_") else raw_tool
+        step_params = dict(raw_step.get("params") or {})
+
+        try:
+            if norm_tool in surface_sub_ops:
+                res = surface_and_shell_op(
+                    session,
+                    uf,
+                    operation=norm_tool,
+                    params=step_params,
+                    verify_level="compact",
+                )
+            elif norm_tool == "surface_and_shell_op":
+                sub_op = raw_step.get("operation") or step_params.pop("operation", None)
+                sub_params = step_params.get("params", step_params)
+                res = surface_and_shell_op(
+                    session,
+                    uf,
+                    operation=sub_op,
+                    params=sub_params,
+                    verify_level="compact",
+                )
+            elif norm_tool in block_dispatch:
+                if norm_tool != "place_or_move_component":
+                    step_params["verify_level"] = "compact"
+                res = block_dispatch[norm_tool](session, uf, **step_params)
+            else:
+                raise ValueError(
+                    f"Unknown batch tool '{raw_tool}'. Valid: create_primitive, extrude_profile, "
+                    "drill_holes, modify_features, surface_and_shell_op (or direct shell/draft/mirror_body/sew/thicken/through_curves/swept/offset_surface), place_or_move_component."
+                )
+
+            last_res = res
+            b_info = res.get("body") or {}
+            b_name = b_info.get("name") or ""
+            if b_name:
+                last_body_name = b_name
+            steps_trace.append({
+                "step": idx,
+                "tool": norm_tool,
+                "status": "ok",
+                "summary": res.get("summary") or res.get("action") or res.get("shape") or res.get("mode") or "done",
+                "body": b_name or f"index:{b_info.get('index', res.get('focus_body_index', 0))}",
+            })
+        except Exception as exc:
+            if stop_on_error:
+                raise RuntimeError(f"[CRITICAL] Batch failed at step {idx} ({norm_tool}): {exc}") from exc
+            steps_trace.append({
+                "step": idx,
+                "tool": norm_tool,
+                "status": "failed",
+                "error": str(exc),
+            })
+
+    work_bodies = list(work.Bodies)
+    focus_body = None
+    if last_body_name:
+        focus_body = nx_context.resolve_target_body(work, last_body_name)
+    elif last_res and "focus_body_index" in last_res and 0 <= int(last_res["focus_body_index"]) < len(work_bodies):
+        focus_body = work_bodies[int(last_res["focus_body_index"])]
+    elif last_res and isinstance(last_res.get("body"), dict) and "index" in last_res["body"]:
+        bi = int(last_res["body"]["index"])
+        if 0 <= bi < len(work_bodies):
+            focus_body = work_bodies[bi]
+    elif work_bodies:
+        focus_body = work_bodies[-1]
+
+    out = {
+        "work_part": work.Leaf,
+        "step_count": len(ops),
+        "succeeded_count": sum(1 for s in steps_trace if s["status"] == "ok"),
+        "steps": steps_trace,
+        "total_work_bodies": len(work_bodies),
+    }
+    if focus_body is not None:
+        focus_idx = work_bodies.index(focus_body)
+        if lvl == "compact":
+            qual = nx_read_tools._inspect_body_surface_quality(
+                uf,
+                body_idx=focus_idx,
+                body_obj=focus_body,
+                btag=focus_body.Tag,
+                include_mass_props=True,
+                ignore_sharp_planar=True,
+            )
+            out["final_body"] = _compact_surface_payload(
+                uf, work, focus_body, focus_idx, "batch_ops", f"{len(ops)} steps", qual
+            )
+        else:
+            out["final_verification"] = nx_building_blocks._verify_work_bodies(
+                session, uf, work, focus_body=focus_body, verify_level="full"
+            )
+            out["final_surface_quality"] = nx_read_tools._inspect_body_surface_quality(
+                uf,
+                body_idx=focus_idx,
+                body_obj=focus_body,
+                btag=focus_body.Tag,
+                include_mass_props=True,
+                ignore_sharp_planar=False,
+            )
+    elif last_res is not None:
+        out["final_result"] = last_res
+    return out

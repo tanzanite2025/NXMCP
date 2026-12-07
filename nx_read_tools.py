@@ -87,6 +87,93 @@ def _assembly_quick_stats(root_comp, max_visit=10000):
     }
 
 
+def _collect_features_summary(part_obj, feature_filter=None, limit=80):
+    """Build Feature <-> Expression & Body lineage table without dumping raw internals."""
+    if part_obj is None:
+        return {"total": 0, "matched": 0, "truncated": False, "items": []}
+
+    # Pre-index Expression -> OwningFeature tag as fallback for builders not populating GetExpressions()
+    expr_by_feat = {}
+    for expr in part_obj.Expressions:
+        try:
+            own_f = expr.GetOwningFeature()
+        except Exception:
+            own_f = None
+        if own_f is not None:
+            try:
+                val = round(float(expr.Value), 6)
+            except Exception:
+                val = expr.RightHandSide
+            expr_by_feat.setdefault(own_f.Tag, {})[expr.Name] = {
+                "name": expr.Name,
+                "rhs": expr.RightHandSide,
+                "value": val,
+            }
+
+    all_items = []
+    feats = list(part_obj.Features)
+    needle = str(feature_filter).strip().lower() if feature_filter else ""
+    for fidx, feat in enumerate(feats):
+        if bool(getattr(feat, "IsInternal", False)):
+            continue
+        fname = getattr(feat, "Name", "") or ""
+        ftype = getattr(feat, "FeatureType", "") or ""
+        jid = getattr(feat, "JournalIdentifier", "") or ""
+
+        linked_map = dict(expr_by_feat.get(feat.Tag, {}))
+        if hasattr(feat, "GetExpressions"):
+            for expr in feat.GetExpressions():
+                if expr.Name not in linked_map:
+                    try:
+                        val = round(float(expr.Value), 6)
+                    except Exception:
+                        val = expr.RightHandSide
+                    linked_map[expr.Name] = {
+                        "name": expr.Name,
+                        "rhs": expr.RightHandSide,
+                        "value": val,
+                    }
+
+        body_names = []
+        if hasattr(feat, "GetBodies"):
+            for b in feat.GetBodies():
+                bname = getattr(b, "Name", "") or ""
+                body_names.append(bname if bname else f"tag:{b.Tag}")
+
+        item = {
+            "index": fidx,
+            "name": fname,
+            "feature_type": ftype,
+            "journal_id": jid,
+            "suppressed": bool(getattr(feat, "Suppressed", False)),
+            "bodies": body_names,
+            "expressions": list(linked_map.values()),
+        }
+        all_items.append(item)
+
+    if needle:
+        matched = [
+            it
+            for it in all_items
+            if needle in it["name"].lower()
+            or needle in it["feature_type"].lower()
+            or needle in it["journal_id"].lower()
+            or any(needle in bn.lower() for bn in it["bodies"])
+            or any(needle in ex["name"].lower() for ex in it["expressions"])
+        ]
+    else:
+        matched = all_items
+
+    lim = max(1, int(limit))
+    out_items = matched[:lim]
+    return {
+        "total": len(all_items),
+        "matched": len(matched),
+        "truncated": len(matched) > len(out_items),
+        "items": out_items,
+    }
+
+
 def get_session_state(
     session,
     uf,
@@ -95,6 +182,9 @@ def get_session_state(
     expr_filter=None,
     expr_limit=80,
     parts_limit=100,
+    include_features=False,
+    feature_filter=None,
+    features_limit=80,
 ):
     """Return L0 lightweight NX session summary (always full IsModified list), filtered expressions, and optional shallow tree."""
     nx_context.require_nx()
@@ -169,7 +259,7 @@ def get_session_state(
         else None
     )
 
-    return {
+    out = {
         "ugii_base_dir": session.GetEnvironmentVariableValue("UGII_BASE_DIR"),
         "ugii_lang": session.GetEnvironmentVariableValue("UGII_LANG"),
         "summary_only": bool(summary_only),
@@ -188,6 +278,9 @@ def get_session_state(
         "assembly_overview": assembly_overview,
         "assembly_tree": assembly_tree,
     }
+    if include_features and work is not None:
+        out["work_features"] = _collect_features_summary(work, feature_filter=feature_filter, limit=features_limit)
+    return out
 
 
 def query_assembly(
@@ -361,7 +454,7 @@ def _inspect_single_target(
                 if ftype in (16, 17, 18, 19):
                     cylindrical_radii.add(round(float(fdata[4]), 4))
 
-        bodies_out.append({
+        entry_b = {
             "index": idx,
             "kind": "solid" if is_solid else f"sheet_or_{btype}",
             "bbox_min_max": [round(x, 4) for x in bbox],
@@ -371,7 +464,11 @@ def _inspect_single_target(
             "faces_truncated": faces_truncated,
             "face_types": dict(face_summary),
             "analytic_radii_mm": sorted(cylindrical_radii)[:25],
-        })
+        }
+        bname = getattr(body_obj, "Name", "") or ""
+        if bname:
+            entry_b["name"] = bname
+        bodies_out.append(entry_b)
 
     out = {
         "target": target_name,
@@ -391,6 +488,68 @@ def _inspect_single_target(
     return out, all_aabbs
 
 
+def _collect_drawings_summary(part_obj, limit=80):
+    """Collect Drafting sheets, views, dimensions (size/text/tolerance), and notes from an NX part."""
+    if part_obj is None:
+        return {"sheet_count": 0, "sheets": [], "dimension_count": 0, "dimensions": [], "note_count": 0, "notes": []}
+
+    lim = max(1, int(limit))
+    sheets_out = []
+    sheets = list(getattr(part_obj, "DrawingSheets", []))
+    for sh in sheets[:lim]:
+        views = [getattr(v, "Name", str(v)) for v in sh.GetDraftingViews()] if hasattr(sh, "GetDraftingViews") else []
+        sheets_out.append({
+            "name": getattr(sh, "Name", "") or "",
+            "height": round(float(getattr(sh, "Height", 0.0)), 4),
+            "length": round(float(getattr(sh, "Length", 0.0)), 4),
+            "unit": str(getattr(sh, "Unit", "")),
+            "projection_angle": str(getattr(sh, "ProjectionAngle", "")),
+            "is_out_of_date": bool(getattr(sh, "IsOutOfDate", False)),
+            "view_count": len(views),
+            "views": views[:40],
+        })
+
+    dims = list(getattr(part_obj, "Dimensions", []))
+    dims_out = []
+    for dim in dims[:lim]:
+        main_txt, dual_txt = ([], [])
+        if hasattr(dim, "GetDimensionText"):
+            res_t = dim.GetDimensionText()
+            if isinstance(res_t, (list, tuple)) and len(res_t) >= 2:
+                main_txt, dual_txt = list(res_t[0] or []), list(res_t[1] or [])
+        dims_out.append({
+            "journal_id": getattr(dim, "JournalIdentifier", "") or "",
+            "type": type(dim).__name__,
+            "computed_size": round(float(getattr(dim, "ComputedSize", 0.0)), 4),
+            "main_text": main_txt,
+            "dual_text": dual_txt,
+            "is_driving": bool(getattr(dim, "IsDriving", False)),
+            "is_approximate": bool(getattr(dim, "IsApproximate", False)),
+            "tolerance_type": str(getattr(dim, "ToleranceType", "")),
+        })
+
+    notes = list(getattr(part_obj, "Notes", []))
+    notes_out = []
+    for nt in notes[:lim]:
+        txt = list(nt.GetText()) if hasattr(nt, "GetText") else []
+        notes_out.append({
+            "journal_id": getattr(nt, "JournalIdentifier", "") or "",
+            "text": txt,
+        })
+
+    return {
+        "sheet_count": len(sheets),
+        "sheets_truncated": len(sheets) > lim,
+        "sheets": sheets_out,
+        "dimension_count": len(dims),
+        "dimensions_truncated": len(dims) > lim,
+        "dimensions": dims_out,
+        "note_count": len(notes),
+        "notes_truncated": len(notes) > lim,
+        "notes": notes_out,
+    }
+
+
 def inspect_geometry(
     session,
     uf,
@@ -401,6 +560,11 @@ def inspect_geometry(
     max_bodies=40,
     max_faces_per_body=400,
     auto_load_fully=True,
+    include_features=False,
+    feature_filter=None,
+    features_limit=80,
+    include_drawings=False,
+    drawings_limit=80,
 ):
     """L2 precision verification: full body counts, bounded face inspection, partial-load guard, and AABB-pruned AskMinimumDist."""
     nx_context.require_nx()
@@ -420,6 +584,12 @@ def inspect_geometry(
         loaded_on_demand=lod_a,
     )
     report = {"primary": prim_dict}
+    if include_features and part_a is not None:
+        report["primary"]["features"] = _collect_features_summary(
+            part_a, feature_filter=feature_filter, limit=features_limit
+        )
+    if include_drawings and part_a is not None:
+        report["primary"]["drawings"] = _collect_drawings_summary(part_a, limit=drawings_limit)
 
     if target_component_name:
         name_b, items_b, part_b, amb_b, lod_b = _get_target_bodies(
@@ -536,6 +706,7 @@ def _inspect_body_surface_quality(
     max_issues=30,
     max_edges=600,
     max_faces=400,
+    ignore_sharp_planar=True,
 ):
     btype = uf.Modeling.AskBodyType(btag)
     is_solid = (btype == NXOpen.UF.UFConstants.UF_MODL_SOLID_BODY)
@@ -555,10 +726,19 @@ def _inspect_body_surface_quality(
     max_g0_gap_mm = 0.0
     max_g1_angle_deg = 0.0
     smooth_shared_edges = 0
+    intentional_sharp_planar_edges = 0
     kinked_shared_edges = 0
     flipped_normal_edges = []
     g0_g1_issues = []
     eval_errors = []
+    face_type_cache = {}
+
+    def _face_type_cached(ftag):
+        ft = face_type_cache.get(ftag)
+        if ft is None:
+            ft = int(uf.Modeling.AskFaceData(ftag)[0])
+            face_type_cache[ftag] = ft
+        return ft
 
     for eidx, edge in enumerate(edges[:lim_edges]):
         etag = edge.Tag
@@ -634,6 +814,14 @@ def _inspect_body_surface_quality(
 
             if edge_max_gap <= float(g0_tol_mm) and edge_max_kink <= float(g1_tol_deg):
                 smooth_shared_edges += 1
+            elif (
+                ignore_sharp_planar
+                and _face_type_cached(f1_tag) in (16, 17, 18, 19, 22)
+                and _face_type_cached(f2_tag) in (16, 17, 18, 19, 22)
+                and edge_max_gap <= float(g0_tol_mm)
+                and edge_max_raw_angle <= 90.0
+            ):
+                intentional_sharp_planar_edges += 1
             else:
                 kinked_shared_edges += 1
                 if len(g0_g1_issues) < lim_issues:
@@ -777,6 +965,7 @@ def _inspect_body_surface_quality(
             "max_g0_gap_mm": round(max_g0_gap_mm, 5),
             "max_g1_angle_deg": round(max_g1_angle_deg, 3),
             "smooth_shared_edges": smooth_shared_edges,
+            "intentional_sharp_planar_edges": intentional_sharp_planar_edges,
             "kinked_shared_edges": kinked_shared_edges,
             "flipped_normal_edge_count": len(flipped_normal_edges),
             "flipped_normal_edges_sample": flipped_normal_edges,
@@ -792,6 +981,9 @@ def _inspect_body_surface_quality(
             "bsurface_sample": bsurface_summary,
         },
     }
+    bname = getattr(body_obj, "Name", "") or ""
+    if bname:
+        out["name"] = bname
     if pull_vec is not None:
         out["draft_analysis"] = {
             "pull_direction": [round(x, 5) for x in pull_vec],
@@ -814,6 +1006,7 @@ def inspect_surface_quality(
     component_name=None,
     part_leaf=None,
     body_indices=None,
+    target_bodies=None,
     edge_sample_count=5,
     pull_direction=None,
     g0_tol_mm=0.01,
@@ -824,6 +1017,7 @@ def inspect_surface_quality(
     max_edges=600,
     max_faces=400,
     auto_load_fully=True,
+    ignore_sharp_planar=True,
 ):
     """Deep L3 surface quality, edge continuity (G0/G1), curvature/self-intersection, draft undercut, and 3D mass inspection."""
     nx_context.require_nx()
@@ -833,13 +1027,34 @@ def inspect_surface_quality(
     if not body_items:
         raise RuntimeError(f"[CRITICAL] No bodies found in target '{target_name}' for surface inspection.")
 
-    if body_indices is not None:
+    body_spec = target_bodies if target_bodies is not None else body_indices
+    if body_spec is not None:
+        if isinstance(body_spec, (int, str)):
+            body_spec = [body_spec]
         selected = []
-        for idx in body_indices:
-            ii = int(idx)
-            if ii < 0 or ii >= len(body_items):
-                raise IndexError(f"[CRITICAL] body_index {ii} out of range [0, {len(body_items) - 1}] in '{target_name}'.")
-            selected.append((ii, body_items[ii][0], body_items[ii][1]))
+        for spec in body_spec:
+            if isinstance(spec, int) and not isinstance(spec, bool):
+                if spec < 0 or spec >= len(body_items):
+                    raise IndexError(f"[CRITICAL] body_index {spec} out of range [0, {len(body_items) - 1}] in '{target_name}'.")
+                selected.append((spec, body_items[spec][0], body_items[spec][1]))
+            else:
+                s = str(spec).strip()
+                if s.lower() == "last_created":
+                    ii = len(body_items) - 1
+                    selected.append((ii, body_items[ii][0], body_items[ii][1]))
+                else:
+                    hits = [(idx, o, t) for idx, (o, t) in enumerate(body_items) if (getattr(o, "Name", "") or "").strip().lower() == s.lower()]
+                    if len(hits) == 1:
+                        selected.append(hits[0])
+                    elif len(hits) > 1:
+                        raise RuntimeError(f"[CRITICAL] Ambiguous body name '{s}' in '{target_name}'.")
+                    elif s.lstrip("-").isdigit():
+                        ii = int(s)
+                        if ii < 0 or ii >= len(body_items):
+                            raise IndexError(f"[CRITICAL] body_index {ii} out of range [0, {len(body_items) - 1}] in '{target_name}'.")
+                        selected.append((ii, body_items[ii][0], body_items[ii][1]))
+                    else:
+                        raise RuntimeError(f"[CRITICAL] Body '{s}' not found in '{target_name}'.")
     else:
         selected = [(idx, obj, tag) for idx, (obj, tag) in enumerate(body_items)]
 
@@ -866,6 +1081,7 @@ def inspect_surface_quality(
             max_issues=max_issues,
             max_edges=max_edges,
             max_faces=max_faces,
+            ignore_sharp_planar=ignore_sharp_planar,
         )
         reports.append(rep)
         total_open_edges += rep["topology"]["open_edge_count"]

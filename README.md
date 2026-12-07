@@ -5,12 +5,15 @@
 ## 为什么做专用 NXMCP（而不是泛化开源底座）
 - **实时接管当前打开的 NX 窗口**：通过本机编译的 `.NET Bridge + WinForms Timer + Session.Execute`，在 NX 主 UI 线程执行高精度 `NXOpen` / `NXOpen.UF` Python 代码，**不卡死缩放/旋转操作**；每步自动写入 `UndoMark`，**脚本中途报错自动 `UndoToMark` 回滚**；`nx_list_undo_marks` / `nx_undo`（默认禁跨用户手工标记）/ `nx_redo`（带 `DisplayPart/WorkPart` 上下文锚点恢复与界面手工栈冲突失效保护）稳定可靠。
 - **防误覆盖与重建硬门禁**：保存前自动快照至 `_nxmcp_backups/` 并写入 `.nxmcp_manifest.json` 指纹；`nx_safe_save` 默认 `SaveComponents.FalseValue` 绝不连带覆盖未备份子零件，遇 `HAND_EDITED_ON_DISK` 外部手改痕迹默认硬阻断；支持 `nx_set_directory_lock`（`.nxmcp_lock.json` 目录保护锁）；`nx_restore_backup` 支持 `BasePart.Reopen` 即时重载刷新；`nx_exec_python` 双重（AST + 运行时 I/O）拦截直调 `.Save/.SaveAs/.CloseAll/.Close`、`os.replace`/`shutil` 与 `%TEMP%` 外 `.prt` 写入。
-- **大装配漏斗式 L0→L3 分流读取（适配数百零件 3D 模型）**：
-  - `nx_get_session_state` 默认仅返回 L0 极简摘要与全量脏零件列表（不倾倒几百行装配树），支持表达式关键词检索（`expr_filter`）；
+- **强协议引导与极致省 Token 架构**：内置 `FastMCP.instructions` 自动路由规则与 Pydantic `Literal` 参数强校验（降低调用拼写错误）；建模回执默认采用 `verify_level="compact"`，并自动过滤规则解析交界边（平面直角/圆柱孔口）锐边噪音，单步回执最高压缩 **91.4%**，同时在发现开放边界/G0缝隙时自动保留告警采样与 `[HINT]` 自愈提示。
+- **大装配漏斗式 L0→L3 分流与特征/图纸读取**：
+  - `nx_get_session_state` 默认仅返回 L0 极简摘要与全量脏零件列表，支持表达式检索（`expr_filter`）与 `include_features=True`（**特征树 ↔ 表达式 ↔ 所属体血缘映射**）；
   - `nx_query_assembly`（L1）支持逐层展开 `parent_path`、关键词、空间 `bbox_region` 邻近件筛选与唯一 **`occurrence_path`**（区分同款标准件实例）；
-  - `nx_inspect_geometry`（L2）支持部分加载按需拉单件（`LoadThisPartFully()`）、全量实体统计不截断、面遍历保护与 **AABB 数学下界剪枝加速测距**；
+  - `nx_inspect_geometry`（L2）支持部分加载按需拉单件（`LoadThisPartFully()`）、**AABB 数学下界剪枝加速测距**、`include_features=True` 与 `include_drawings=True`（**2D 工程图纸/视图/尺寸/公差/注释读取**）；
   - `nx_capture_view` 支持 `isolate_components` 局部孤立显隐截图并自动还原。
-- **高密度“语义级复合工程积木”（`nx_building_blocks.py` + `nx_surface_tools.py`，26 个精简工具覆盖全流程）**：
+- **高密度“语义级复合工程积木”（`nx_building_blocks.py` + `nx_surface_tools.py`，27 个精简工具覆盖全流程）**：
+  - 全系列造型积木支持 **`body_name` 命名打标** 与 `target_body="last_created" | <body_name>` 寻址，彻底摆脱多步建模下标漂移；
+  - `nx_batch_ops`（单轮调用顺序执行造体/阵孔/倒角/抽壳等多步工艺，整体包裹在 1 个 `UndoMark` 内支持中途报错自动全撤回）；
   - `nx_create_primitive`（方块/圆柱/一步空心圆管 `tube`/圆锥/防崩溃 UF 旋转，带避共面融合与即时尺寸返回）；
   - `nx_extrude_profile`（直插精确 `LINE/ARC/CIRCLE` 与 DXF 曲线轮廓拉伸，支持 `through_all` 自动算贯穿切槽）；
   - `nx_drill_holes`（点列/矩形阵列/圆周 PCD 阵列孔与沉头阶梯孔一键批打）；
@@ -18,7 +21,7 @@
   - `nx_place_or_move_component`（装配加件与绕任意枢轴点旋转调姿，同一次返回直接可选 `check_clearance_with` 验干涉）；
   - `nx_surface_and_shell_op`（自由曲面放样 `through_curves`、扫掠 `swept`、偏置 `offset_surface`、片体缝合转实体 `sew`、加厚 `thicken`，以及语义删面抽壳 `shell`、脱模拔模 `draft`、对称镜像体 `mirror_body`）；
   - `nx_inspect_surface_quality`（L3 深度曲面体检：自由/开放边统计、跨边 G0 间隙与 G1 连续性及法向翻转检测、最小曲率半径防自交预警、自交/尖刺缺陷、拔模倒扣角度扫描、3D 精确体积/表面积/质量/重心）；
-  - `nx_export_cad`（支持 `STEP AP203/AP214/AP242` 实体 B-Rep、`Parasolid .x_t` 与 `STL` 二进制/ASCII 安全导出，自带锁保护与备份护栏）。
+  - `nx_export_cad`（支持 `STEP AP203/AP214/AP242` 实体 B-Rep、`Parasolid .x_t`、`STL` 二进制/ASCII，以及 2D 工程图 `PDF` / `DXF` / `DWG` 安全导出，自带锁保护与备份护栏）。
 - **硬核工程精度工具**：真实体/面类型与圆弧半径核验（`AskFaceData`）、全局精确包围盒与组件最小间隙/干涉检查（`AskMinimumDist`）、DXF 真圆弧曲线提取、Facet 精细化防多边形显示、实时视口截图自检（`ImageExportBuilder`）。
 - **本机官方 XML API 精准检索**：离线 SQLite FTS5 索引 `<UGII_BASE_DIR>\NXBIN\managed\NXOpen*.xml`，换机器或换 NX 版本只需改环境变量即可自动适配新版本文档与编译桥接器。
 

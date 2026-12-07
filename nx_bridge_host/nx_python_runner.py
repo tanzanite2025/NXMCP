@@ -21,6 +21,29 @@ _guarded_open = exec_guard.guarded_open
 validate_exec_python_ast = exec_guard.validate_exec_python_ast
 
 
+def _format_actionable_error(exc, tb_str):
+    """Trim noisy deep traceback boilerplate and attach a concise NX recovery hint when recognizable."""
+    msg = str(exc) or exc.__class__.__name__
+    low = msg.lower()
+    hint = None
+    if "tool and target do not intersect" in low or "unable to perform boolean" in low or "coplanar" in low:
+        hint = "Check body overlap/coordinates; for coplanar unite joints try coplanar_overlap_mm=0.5~1.0."
+    elif "missing target body" in low:
+        hint = "Ensure target body exists (check nx_get_session_state) and Sew Type matches Sheet bodies."
+    elif "out of range" in low or "contains zero bodies" in low:
+        hint = "Call nx_get_session_state or nx_inspect_geometry to verify active WorkPart and body count."
+    elif "has no attribute" in low or "no overload matches" in low:
+        hint = "Call nx_lookup_api(query=...) to verify exact NXOpen/UF signatures on this NX version."
+    elif "hand_edited_on_disk" in low or "locked directory" in low:
+        hint = "Disk file is protected; inspect changes/backups first or explicitly pass allow_overwrite*."
+
+    tb_lines = [ln for ln in tb_str.strip().splitlines() if ln.strip()]
+    tail = "\n".join(tb_lines[-6:]) if len(tb_lines) > 6 else "\n".join(tb_lines)
+    if hint:
+        return f"{tail}\n[HINT] {hint}"
+    return tail
+
+
 def _write_json(path, payload):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
@@ -88,6 +111,7 @@ def nxmcp_run_entry(arg_or_args):
             "modify_features": lambda: nx_building_blocks.modify_features(session, uf, **params),
             "place_or_move_component": lambda: nx_building_blocks.place_or_move_component(session, uf, **params),
             "surface_and_shell_op": lambda: nx_surface_tools.surface_and_shell_op(session, uf, **params),
+            "batch_ops": lambda: nx_surface_tools.batch_ops(session, uf, **params),
             "capture_view": lambda: nx_write_tools.capture_view(session, uf, **params),
             "set_fine_display": lambda: nx_write_tools.set_fine_display(session, **params),
             "import_step_flat": lambda: nx_write_tools.import_step_flat(session, uf, **params),
@@ -103,12 +127,12 @@ def nxmcp_run_entry(arg_or_args):
         data = action_table[action]()
         _write_json(result_file, {"ok": True, "data": data, "stdout": stdout_buf.getvalue()})
         return 0
-    except Exception:
+    except Exception as exc:
         _write_json(
             result_file,
             {
                 "ok": False,
-                "error": traceback.format_exc(),
+                "error": _format_actionable_error(exc, traceback.format_exc()),
                 "stdout": stdout_buf.getvalue(),
             },
         )

@@ -7,8 +7,10 @@ import os
 import socket
 import struct
 import sys
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 _ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _ROOT_DIR not in sys.path:
@@ -19,7 +21,24 @@ import nx_api_index
 import nx_precision_lib as nxp
 import safety_guard
 
-mcp = FastMCP("NXMCP")
+NXMCP_INSTRUCTIONS = (
+    "NXMCP controls live Siemens NX on the UI main thread with automatic UndoMark & error rollback.\n"
+    "1. Large-assembly funnel (L0->L3): Start with nx_get_session_state(summary_only=True); "
+    "narrow via nx_query_assembly(parent_path/keyword/bbox_region) -> use occurrence_path -> "
+    "nx_inspect_geometry(include_faces=False first); use nx_inspect_surface_quality for BSurface/open-edge/draft/mass.\n"
+    "2. Modeling priority: PREFER semantic tools (nx_batch_ops for multi-step builds, nx_create_primitive, "
+    "nx_extrude_profile, nx_drill_holes, nx_modify_features, nx_surface_and_shell_op, nx_place_or_move_component) "
+    "over nx_exec_python. Use body_name / target_body='last_created' to avoid index drift. "
+    "Call nx_lookup_api before unfamiliar NXOpen/UF code; preserve true ARC/CIRCLE curves.\n"
+    "3. Verify & protect: Check solid/sheet/size/clearance + nx_capture_view before finishing. "
+    "Save via nx_safe_save only; run nx_preflight_rebuild before multi-part rebuilds."
+)
+
+BooleanOp = Literal["create", "unite", "subtract", "intersect"]
+AxisPreset = Literal["X", "+X", "-X", "Y", "+Y", "-Y", "Z", "+Z", "-Z"]
+PlanePreset = Literal["XY", "XZ", "YZ"]
+
+mcp = FastMCP("NXMCP", instructions=NXMCP_INSTRUCTIONS)
 
 BRIDGE_HOST = os.environ.get("NXMCP_HOST", "127.0.0.1")
 BRIDGE_PORT = int(os.environ.get("NXMCP_PORT", "18312"))
@@ -74,17 +93,18 @@ def nx_get_session_state(
     expr_filter: str = "",
     expr_limit: int = 80,
     parts_limit: int = 100,
+    include_features: Annotated[bool, Field(description="Include Feature<->Expression<->Body lineage table.")] = False,
+    feature_filter: str = "",
 ) -> str:
-    """L0 lightweight session overview: active WorkPart/DisplayPart, FULL unsaved IsModified list, filtered expressions, and top assembly stats.
-
-    In large assemblies (hundreds of parts), keep summary_only=True to avoid context bloat, then use nx_query_assembly to drill down.
-    """
+    """L0 session overview: active parts, IsModified list, filtered expressions, and optional feature lineage."""
     params = {
         "summary_only": bool(summary_only),
         "tree_depth": int(tree_depth),
         "expr_filter": expr_filter or None,
         "expr_limit": int(expr_limit),
         "parts_limit": int(parts_limit),
+        "include_features": bool(include_features),
+        "feature_filter": feature_filter or None,
     }
     return json.dumps(
         _send_bridge_request({"action": "session_state", "undo": False, "params": params}),
@@ -168,8 +188,11 @@ def nx_inspect_geometry(
     max_bodies: int = 40,
     max_faces_per_body: int = 400,
     auto_load_fully: bool = True,
+    include_features: bool = False,
+    feature_filter: str = "",
+    include_drawings: Annotated[bool, Field(description="Include 2D Drafting sheets, views, dimensions, and notes.")] = False,
 ) -> str:
-    """L2 precision geometry verification: full solid/sheet counts, analytic face radii, AABB-pruned 3D clearance, and occurrence_path targeting."""
+    """L2 precision geometry verification: solid/sheet counts, radii, clearance, features, and 2D drawings."""
     params = {
         "component_name": component_name or None,
         "target_component_name": target_component_name or None,
@@ -178,6 +201,9 @@ def nx_inspect_geometry(
         "max_bodies": int(max_bodies),
         "max_faces_per_body": int(max_faces_per_body),
         "auto_load_fully": bool(auto_load_fully),
+        "include_features": bool(include_features),
+        "feature_filter": feature_filter or None,
+        "include_drawings": bool(include_drawings),
     }
     return json.dumps(
         _send_bridge_request({"action": "inspect_geometry", "undo": False, "params": params}),
@@ -191,6 +217,7 @@ def nx_inspect_surface_quality(
     component_name: str = "",
     part_leaf: str = "",
     body_indices: list[int] | None = None,
+    target_bodies: Annotated[list[int | str] | None, Field(description="Target body indices, body names, or ['last_created'].")] = None,
     edge_sample_count: int = 5,
     pull_direction: list[float] | None = None,
     g0_tol_mm: float = 0.01,
@@ -198,12 +225,14 @@ def nx_inspect_surface_quality(
     density_kg_m3: float = 7850.0,
     include_mass_props: bool = True,
     max_issues: int = 30,
+    ignore_sharp_planar: Annotated[bool, Field(description="Ignore expected sharp angles between two planar faces in g0_g1_issues_sample.")] = True,
 ) -> str:
-    """Deep L3 surface & physical audit: open/free boundary edges (why sew fails), cross-edge G0/G1 continuity & flipped normals, min curvature radius, self-intersection/spikes, draft-angle undercut scan, and 3D mass/volume/centroid."""
+    """Deep L3 surface & physical audit: open/free edges, G0/G1 continuity, min radius, draft undercut, and 3D mass."""
     params = {
         "component_name": component_name or None,
         "part_leaf": part_leaf or None,
         "body_indices": [int(i) for i in body_indices] if body_indices is not None else None,
+        "target_bodies": list(target_bodies) if target_bodies is not None else None,
         "edge_sample_count": int(edge_sample_count),
         "pull_direction": [float(x) for x in pull_direction] if pull_direction is not None else None,
         "g0_tol_mm": float(g0_tol_mm),
@@ -211,6 +240,7 @@ def nx_inspect_surface_quality(
         "density_kg_m3": float(density_kg_m3),
         "include_mass_props": bool(include_mass_props),
         "max_issues": int(max_issues),
+        "ignore_sharp_planar": bool(ignore_sharp_planar),
     }
     return json.dumps(
         _send_bridge_request({"action": "inspect_surface_quality", "undo": False, "params": params}),
@@ -222,15 +252,21 @@ def nx_inspect_surface_quality(
 @mcp.tool()
 def nx_capture_view(
     out_png_path: str,
-    view_name: str = "Trimetric",
+    view_name: Literal["Top", "Front", "Right", "Left", "Back", "Bottom", "Isometric", "Trimetric"] = "Trimetric",
     fit: bool = True,
-    rendering_style: str = "ShadedWithEdges",
-    isolate_components: list[str] | None = None,
+    rendering_style: Literal[
+        "ShadedWithEdges",
+        "Shaded",
+        "WireframeWithHiddenEdges",
+        "WireframeWithDimHiddenEdges",
+        "StaticWireframe",
+    ] = "ShadedWithEdges",
+    isolate_components: Annotated[
+        list[str] | None,
+        Field(description="Occurrence paths to isolate during capture, then unblank automatically."),
+    ] = None,
 ) -> str:
-    """Orient the live NX graphics viewport (Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric) and export a PNG screenshot.
-
-    In large assemblies, pass isolate_components=['SUB/COMP#1', ...] to temporarily hide unrelated bodies for unobstructed local inspection (automatically unblanked afterward).
-    """
+    """Orient NX viewport and export PNG screenshot (optionally isolating components in crowded assemblies)."""
     params = {
         "out_png_path": out_png_path,
         "view_name": view_name or None,
@@ -247,30 +283,30 @@ def nx_capture_view(
 
 @mcp.tool()
 def nx_create_primitive(
-    shape: str,
+    shape: Literal["block", "cylinder", "tube", "cone", "revolve_profile"],
     origin: list[float] | None = None,
-    axis: str = "Z",
-    size_xyz: list[float] | None = None,
+    axis: AxisPreset | list[float] = "Z",
+    size_xyz: Annotated[list[float] | None, Field(description="[X,Y,Z] lengths for block")] = None,
     diameter: float | None = None,
-    outer_diameter: float | None = None,
-    inner_diameter: float | None = None,
+    outer_diameter: Annotated[float | None, Field(description="OD for shape='tube'")] = None,
+    inner_diameter: Annotated[float | None, Field(description="ID for shape='tube'")] = None,
     top_diameter: float = 0.0,
     height: float | None = None,
-    profile_segments: list[dict] | None = None,
+    profile_segments: Annotated[list[dict] | None, Field(description="LINE/ARC loop for shape='revolve_profile'")] = None,
     limit_deg: list[str] | None = None,
-    boolean_op: str = "create",
+    boolean_op: BooleanOp = "create",
     target_body_index: int = 0,
+    target_body: int | str | None = None,
+    body_name: str = "",
     coplanar_overlap_mm: float = 0.0,
+    verify_level: Literal["compact", "full"] = "compact",
 ) -> str:
-    """Semantic CAD block: build block/cylinder/hollow tube/cone/UF-revolve with optional unite/subtract, coplanar overlap guard, and built-in radius/bbox verification.
-
-    Use shape='tube' (outer_diameter, inner_diameter, height) to create sleeves/rings in 1 call.
-    Returns live solid counts, size_xyz, and analytic_radii_mm immediately.
-    """
+    """Create primitive or hollow tube/revolve solid with optional boolean, overlap guard, and verification."""
+    axis_val = [float(x) for x in axis] if isinstance(axis, (list, tuple)) else axis
     params = {
         "shape": shape,
         "origin": [float(x) for x in origin] if origin else [0.0, 0.0, 0.0],
-        "axis": axis,
+        "axis": axis_val,
         "size_xyz": [float(x) for x in size_xyz] if size_xyz else None,
         "diameter": float(diameter) if diameter is not None else None,
         "outer_diameter": float(outer_diameter) if outer_diameter is not None else None,
@@ -281,7 +317,10 @@ def nx_create_primitive(
         "limit_deg": tuple(limit_deg) if limit_deg else ("0", "360"),
         "boolean_op": boolean_op,
         "target_body_index": int(target_body_index),
+        "target_body": target_body,
+        "body_name": body_name or None,
         "coplanar_overlap_mm": float(coplanar_overlap_mm),
+        "verify_level": verify_level,
     }
     return json.dumps(
         _send_bridge_request({"action": "create_primitive", "undo": True, "label": f"Create {shape}", "params": params}),
@@ -292,27 +331,34 @@ def nx_create_primitive(
 
 @mcp.tool()
 def nx_extrude_profile(
-    segments: list[dict],
-    plane: str = "XY",
+    segments: Annotated[list[dict], Field(description="Closed LINE/ARC/CIRCLE segments (compatible with nx_dxf_read_curves).")],
+    plane: PlanePreset = "XY",
     origin: list[float] | None = None,
-    direction: str = "",
+    direction: Literal["", "X", "+X", "-X", "Y", "+Y", "-Y", "Z", "+Z", "-Z"] | list[float] = "",
     start_mm: float = 0.0,
     end_mm: float = 10.0,
     through_all: bool = False,
-    boolean_op: str = "create",
+    boolean_op: BooleanOp = "create",
     target_body_index: int = 0,
+    target_body: int | str | None = None,
+    body_name: str = "",
+    verify_level: Literal["compact", "full"] = "compact",
 ) -> str:
-    """True-curve closed profile extrude/cut block: accepts exact LINE/ARC/CIRCLE segments (including nx_dxf_read_curves output) with optional through_all cut & live verification."""
+    """True-curve closed profile extrude/cut block with optional through_all and live verification."""
+    dir_val = [float(x) for x in direction] if isinstance(direction, (list, tuple)) else (direction or None)
     params = {
         "segments": segments,
         "plane": plane,
         "origin": [float(x) for x in origin] if origin else None,
-        "direction": direction or None,
+        "direction": dir_val,
         "start_mm": float(start_mm),
         "end_mm": float(end_mm),
         "through_all": bool(through_all),
         "boolean_op": boolean_op,
         "target_body_index": int(target_body_index),
+        "target_body": target_body,
+        "body_name": body_name or None,
+        "verify_level": verify_level,
     }
     return json.dumps(
         _send_bridge_request({"action": "extrude_profile", "undo": True, "label": f"Extrude {boolean_op}", "params": params}),
@@ -327,23 +373,28 @@ def nx_drill_holes(
     points: list[list[float]] | None = None,
     grid: dict | None = None,
     bolt_circle: dict | None = None,
-    axis: str = "-Z",
+    axis: AxisPreset | list[float] = "-Z",
     depth: float = 0.0,
     through_all: bool = False,
     counterbore: dict | None = None,
     target_body_index: int = 0,
+    target_body: int | str | None = None,
+    verify_level: Literal["compact", "full"] = "compact",
 ) -> str:
-    """Batch hole/counterbore drilling block: accepts explicit points, rectangular grid, or circular PCD bolt_circle and verifies hole cylinder radii."""
+    """Batch drill/counterbore holes from points, rectangular grid, or circular bolt_circle pattern."""
+    axis_val = [float(x) for x in axis] if isinstance(axis, (list, tuple)) else axis
     params = {
         "diameter": float(diameter),
         "points": points,
         "grid": grid,
         "bolt_circle": bolt_circle,
-        "axis": axis,
+        "axis": axis_val,
         "depth": float(depth),
         "through_all": bool(through_all),
         "counterbore": counterbore,
         "target_body_index": int(target_body_index),
+        "target_body": target_body,
+        "verify_level": verify_level,
     }
     return json.dumps(
         _send_bridge_request({"action": "drill_holes", "undo": True, "label": "Drill Holes", "params": params}),
@@ -354,19 +405,30 @@ def nx_drill_holes(
 
 @mcp.tool()
 def nx_modify_features(
-    action: str,
+    action: Literal["edge_chamfer", "edge_blend", "edit_expressions", "boolean"],
     body_index: int = 0,
-    edge_selector: str = "all_top_edges",
+    edge_selector: Literal[
+        "all_top_edges",
+        "all_bottom_edges",
+        "vertical_edges",
+        "circular_edges",
+        "bbox_edges",
+        "all_edges",
+    ] = "all_top_edges",
     value_mm: float | None = None,
     distance2_mm: float | None = None,
     bbox_region: list[float] | None = None,
     radius_range: list[float] | None = None,
     expressions: dict | None = None,
-    boolean_op: str = "unite",
+    boolean_op: Literal["unite", "subtract", "intersect"] = "unite",
     target_body_index: int = 0,
+    target_body: int | str | None = None,
     tool_body_indices: list[int] | None = None,
+    tool_bodies: list[int | str] | None = None,
+    body_name: str = "",
+    verify_level: Literal["compact", "full"] = "compact",
 ) -> str:
-    """Semantic refinement block: edge_chamfer / edge_blend via geometric edge selectors (all_top_edges, all_bottom_edges, vertical_edges, circular_edges, bbox_edges, all_edges), batch edit_expressions + DoUpdate, or multi-body boolean."""
+    """Apply semantic edge chamfer/blend, batch expression updates + DoUpdate, or multi-body boolean."""
     params = {
         "action": action,
         "body_index": int(body_index),
@@ -378,7 +440,11 @@ def nx_modify_features(
         "expressions": expressions,
         "boolean_op": boolean_op,
         "target_body_index": int(target_body_index),
+        "target_body": target_body,
         "tool_body_indices": [int(x) for x in tool_body_indices] if tool_body_indices else None,
+        "tool_bodies": list(tool_bodies) if tool_bodies is not None else None,
+        "body_name": body_name or None,
+        "verify_level": verify_level,
     }
     return json.dumps(
         _send_bridge_request({"action": "modify_features", "undo": True, "label": f"Modify {action}", "params": params}),
@@ -389,19 +455,24 @@ def nx_modify_features(
 
 @mcp.tool()
 def nx_place_or_move_component(
-    mode: str = "move",
+    mode: Literal["add", "move"] = "move",
     component_name: str = "",
     part_path: str = "",
     origin: list[float] | None = None,
     euler_deg: list[float] | None = None,
     reference_set: str = "Entire Part",
     delta_xyz: list[float] | None = None,
-    rotate_axis: str = "",
+    rotate_axis: Literal["", "X", "+X", "-X", "Y", "+Y", "-Y", "Z", "+Z", "-Z"] | list[float] = "",
     rotate_deg: float = 0.0,
     rotate_pivot: list[float] | None = None,
     check_clearance_with: str = "",
 ) -> str:
-    """Assembly placement/positioning block: add a child part OR translate & rotate an existing component/occurrence_path around an arbitrary pivot point, with optional immediate clearance/clash check."""
+    """Add child part or translate/rotate existing component around rotate_pivot with optional clearance check."""
+    rot_axis_val = (
+        [float(x) for x in rotate_axis]
+        if isinstance(rotate_axis, (list, tuple))
+        else (rotate_axis or None)
+    )
     params = {
         "mode": mode,
         "component_name": component_name or None,
@@ -410,7 +481,7 @@ def nx_place_or_move_component(
         "euler_deg": [float(x) for x in euler_deg] if euler_deg else [0.0, 0.0, 0.0],
         "reference_set": reference_set,
         "delta_xyz": [float(x) for x in delta_xyz] if delta_xyz else [0.0, 0.0, 0.0],
-        "rotate_axis": rotate_axis or None,
+        "rotate_axis": rot_axis_val,
         "rotate_deg": float(rotate_deg),
         "rotate_pivot": [float(x) for x in rotate_pivot] if rotate_pivot else None,
         "check_clearance_with": check_clearance_with or None,
@@ -424,27 +495,59 @@ def nx_place_or_move_component(
 
 @mcp.tool()
 def nx_surface_and_shell_op(
-    operation: str,
-    params: dict | None = None,
+    operation: Literal[
+        "through_curves",
+        "swept",
+        "offset_surface",
+        "sew",
+        "thicken",
+        "shell",
+        "draft",
+        "mirror_body",
+    ],
+    params: Annotated[
+        dict | None,
+        Field(
+            description="Operation dict: sections/guides/body_preference; body_index/face_selector/offset_distance; body_indices/expect_solid; first_offset; thickness/remove_faces/inward; angle_deg/pull_direction; plane/plane_offset/unite."
+        ),
+    ] = None,
+    verify_level: Literal["compact", "full"] = "compact",
 ) -> str:
-    """High-density freeform surface & process feature tool supporting undoable modeling operations.
-
-    Supported operations:
-    - through_curves: params={sections: [{type: circle|arc|rect|line|polyline, ...}, ...], body_preference: solid|sheet, patch_type: multiple|single}
-    - swept: params={sections: [...], guides: [...], section_location: anywhere|ends_of_guides, interpolation: cubic|linear|blend}
-    - offset_surface: params={body_index: 0, face_selector: all|planar|bsurface|top_planar|..., offset_distance: 2.0, flip: False}
-    - sew: params={body_indices: [0, 1, ...], sew_type: solid|sheet, tolerance: 0.0254, expect_solid: True}
-    - thicken: params={body_index: 0, face_selector: all|bsurface|[idx...], first_offset: 2.0, second_offset: 0.0, boolean_op: create|unite|subtract}
-    - shell: params={body_index: 0, thickness: 2.0, remove_faces: top_planar|bottom_planar|largest_planar|none|[idx...], inward: True}
-    - draft: params={body_index: 0, angle_deg: 3.0, pull_direction: "Z", stationary_face_selector: bottom_planar, face_selector: vertical_planar}
-    - mirror_body: params={body_index: 0, plane: "XY"|"XZ"|"YZ"|{origin, normal}, plane_offset: 0.0, associative: True, unite: False}
-    """
+    """Freeform surface modeling, sewing sheets to solid, thickening, shelling, draft, and body mirror."""
     payload = {
         "operation": str(operation),
         "params": dict(params or {}),
+        "verify_level": verify_level,
     }
     return json.dumps(
         _send_bridge_request({"action": "surface_and_shell_op", "undo": True, "label": f"Surface {operation}", "params": payload}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_batch_ops(
+    ops: Annotated[
+        list[dict],
+        Field(
+            description="Ordered steps: [{tool: create_primitive|extrude_profile|drill_holes|modify_features|shell|draft|mirror_body|sew|thicken|through_curves|swept|offset_surface|place_or_move_component, params: {...}}, ...]."
+        ),
+    ],
+    stop_on_error: bool = True,
+    verify_level: Literal["compact", "full"] = "compact",
+) -> str:
+    """Execute multiple semantic modeling/process steps in 1 bridge call under 1 atomic UndoMark (auto-rollback on error)."""
+    payload = {
+        "ops": list(ops),
+        "stop_on_error": bool(stop_on_error),
+        "verify_level": verify_level,
+    }
+    return json.dumps(
+        _send_bridge_request(
+            {"action": "batch_ops", "undo": True, "label": f"Batch ({len(ops)} ops)", "params": payload},
+            timeout_sec=150.0,
+        ),
         ensure_ascii=False,
         indent=2,
     )
@@ -491,23 +594,29 @@ def nx_import_step_flat(
 @mcp.tool()
 def nx_export_cad(
     out_path: str,
-    format: str = "step",
+    format: Literal["step", "parasolid", "stl", "pdf", "dxf", "dwg"] = "step",
     body_indices: list[int] | None = None,
-    step_schema: str = "AP214",
+    target_bodies: list[int | str] | None = None,
+    step_schema: Literal["AP203", "AP214", "AP242", "AP242ED2"] = "AP214",
     stl_chordal_tol: float = 0.05,
     stl_angular_tol: float = 15.0,
     stl_binary: bool = True,
+    sheet_names: Annotated[list[str] | None, Field(description="Drafting sheet names for pdf/dxf/dwg export (all sheets if omitted).")] = None,
+    dxf_export_data: Literal["auto", "drawing", "modeling"] = "auto",
     allow_overwrite: bool = False,
 ) -> str:
-    """Safely export active NX WorkPart bodies to STEP (AP203/AP214/AP242), Parasolid (.x_t), or STL with overwrite/lock guard."""
+    """Safely export WorkPart bodies (STEP/Parasolid/STL) or 2D Drafting sheets (PDF/DXF/DWG) with lock/overwrite guard."""
     params = {
         "out_path": out_path,
         "format": format,
         "body_indices": [int(i) for i in body_indices] if body_indices is not None else None,
+        "target_bodies": list(target_bodies) if target_bodies is not None else None,
         "step_schema": step_schema,
         "stl_chordal_tol": float(stl_chordal_tol),
         "stl_angular_tol": float(stl_angular_tol),
         "stl_binary": bool(stl_binary),
+        "sheet_names": list(sheet_names) if sheet_names else None,
+        "dxf_export_data": dxf_export_data,
         "allow_overwrite": bool(allow_overwrite),
     }
     return json.dumps(

@@ -18,6 +18,7 @@ query_assembly = nx_read_tools.query_assembly
 inspect_geometry = nx_read_tools.inspect_geometry
 inspect_surface_quality = nx_read_tools.inspect_surface_quality
 surface_and_shell_op = nx_surface_tools.surface_and_shell_op
+batch_ops = nx_surface_tools.batch_ops
 
 set_fine_display = nx_write_tools.set_fine_display
 capture_view = nx_write_tools.capture_view

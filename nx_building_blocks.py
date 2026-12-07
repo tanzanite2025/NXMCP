@@ -106,7 +106,11 @@ def _create_cylinder_body(work, origin, axis_vec, diameter, height):
     return created[0]
 
 
-def _verify_work_bodies(session, uf, work, focus_body=None):
+def _verify_work_bodies(session, uf, work, focus_body=None, verify_level="compact"):
+    lvl = str(verify_level or "compact").strip().lower()
+    if lvl not in ("compact", "full"):
+        raise ValueError(f"[CRITICAL] verify_level must be 'compact' or 'full', got: {verify_level}")
+
     all_bodies = list(work.Bodies)
     focus_list = [(focus_body, focus_body.Tag)] if focus_body is not None else [(b, b.Tag) for b in all_bodies]
     summary, _ = nx_read_tools._inspect_single_target(
@@ -119,11 +123,45 @@ def _verify_work_bodies(session, uf, work, focus_body=None):
         max_bodies=10,
         max_faces_per_body=200,
     )
-    return {
+    if lvl == "full":
+        return {
+            "work_part": work.Leaf,
+            "total_work_bodies": len(all_bodies),
+            "inspected": summary,
+        }
+
+    out = {
         "work_part": work.Leaf,
         "total_work_bodies": len(all_bodies),
-        "inspected": summary,
+        "solid_count": sum(1 for b in all_bodies if b.IsSolidBody),
+        "sheet_count": sum(1 for b in all_bodies if not b.IsSolidBody),
     }
+    bodies_info = summary.get("bodies") or []
+    if focus_body is not None and bodies_info:
+        b0 = bodies_info[0]
+        bidx = all_bodies.index(focus_body) if focus_body in all_bodies else b0["index"]
+        out["body"] = {
+            "index": bidx,
+            "name": getattr(focus_body, "Name", "") or "",
+            "kind": b0["kind"],
+            "size_xyz": b0["size_xyz"],
+            "bbox_min_max": b0["bbox_min_max"],
+            "face_count": b0["face_count"],
+            "edge_count": b0["edge_count"],
+            "face_types": b0["face_types"],
+            "analytic_radii_mm": b0["analytic_radii_mm"][:10],
+        }
+    elif bodies_info:
+        out["bodies"] = [
+            {
+                "index": b["index"],
+                "kind": b["kind"],
+                "size_xyz": b["size_xyz"],
+                "analytic_radii_mm": b["analytic_radii_mm"][:10],
+            }
+            for b in bodies_info[:5]
+        ]
+    return out
 
 
 def create_primitive(
@@ -142,7 +180,10 @@ def create_primitive(
     limit_deg=("0", "360"),
     boolean_op="create",
     target_body_index=0,
+    target_body=None,
+    body_name=None,
     coplanar_overlap_mm=0.0,
+    verify_level="compact",
 ):
     """Unified high-precision primitive builder (block/cylinder/tube/cone/revolve_profile) with boolean & verification."""
     nx_context.require_nx()
@@ -153,13 +194,8 @@ def create_primitive(
     shape_key = str(shape).strip().lower()
     bool_key = str(boolean_op or "create").strip().lower()
     pre_bodies = list(work.Bodies)
-    target_body = None
-    if bool_key != "create":
-        if target_body_index < 0 or target_body_index >= len(pre_bodies):
-            raise ValueError(
-                f"[CRITICAL] target_body_index={target_body_index} out of range (work has {len(pre_bodies)} body/bodies)."
-            )
-        target_body = pre_bodies[target_body_index]
+    tgt_spec = target_body if target_body is not None else target_body_index
+    resolved_target = nx_context.resolve_target_body(work, tgt_spec) if bool_key != "create" else None
 
     pre_tags = {b.Tag for b in pre_bodies}
     axis_vec = _resolve_axis_vec(axis)
@@ -236,10 +272,11 @@ def create_primitive(
 
     focus_body = new_bodies[0]
     if bool_key != "create":
-        _apply_boolean_bodies(work, target_body, new_bodies, bool_key)
-        focus_body = target_body if any(b.Tag == target_body.Tag for b in work.Bodies) else None
+        _apply_boolean_bodies(work, resolved_target, new_bodies, bool_key)
+        focus_body = resolved_target if any(b.Tag == resolved_target.Tag for b in work.Bodies) else None
+    nx_context.tag_created_body(focus_body, body_name)
 
-    result = _verify_work_bodies(session, uf, work, focus_body=focus_body)
+    result = _verify_work_bodies(session, uf, work, focus_body=focus_body, verify_level=verify_level)
     result["shape"] = shape_key
     result["boolean_op"] = bool_key
     return result
@@ -303,6 +340,9 @@ def extrude_profile(
     through_all=False,
     boolean_op="create",
     target_body_index=0,
+    target_body=None,
+    body_name=None,
+    verify_level="compact",
 ):
     """Build exact LINE/ARC/CIRCLE section on a plane and extrude (create/unite/subtract) with through_all support."""
     nx_context.require_nx()
@@ -314,13 +354,8 @@ def extrude_profile(
 
     bool_key = str(boolean_op or "create").strip().lower()
     pre_bodies = list(work.Bodies)
-    target_body = None
-    if bool_key != "create":
-        if target_body_index < 0 or target_body_index >= len(pre_bodies):
-            raise ValueError(
-                f"[CRITICAL] target_body_index={target_body_index} out of range (work has {len(pre_bodies)} body/bodies)."
-            )
-        target_body = pre_bodies[target_body_index]
+    tgt_spec = target_body if target_body is not None else target_body_index
+    resolved_target = nx_context.resolve_target_body(work, tgt_spec) if bool_key != "create" else None
 
     p_orig, x_dir, y_dir, p_normal = _resolve_plane(plane)
     if origin is not None:
@@ -419,10 +454,11 @@ def extrude_profile(
 
     focus_body = new_bodies[0]
     if bool_key != "create":
-        _apply_boolean_bodies(work, target_body, new_bodies, bool_key)
-        focus_body = target_body if any(b.Tag == target_body.Tag for b in work.Bodies) else None
+        _apply_boolean_bodies(work, resolved_target, new_bodies, bool_key)
+        focus_body = resolved_target if any(b.Tag == resolved_target.Tag for b in work.Bodies) else None
+    nx_context.tag_created_body(focus_body, body_name)
 
-    result = _verify_work_bodies(session, uf, work, focus_body=focus_body)
+    result = _verify_work_bodies(session, uf, work, focus_body=focus_body, verify_level=verify_level)
     result["curve_count"] = len(curves)
     result["extrude_limits_mm"] = [round(eff_start, 4), round(eff_end, 4)]
     result["boolean_op"] = bool_key
@@ -492,18 +528,16 @@ def drill_holes(
     through_all=False,
     counterbore=None,
     target_body_index=0,
+    target_body=None,
+    verify_level="compact",
 ):
     """Batch-drill through/blind/counterbored holes from points, rectangular grid, or bolt-circle PCD."""
     nx_context.require_nx()
     work = session.Parts.Work
     if work is None:
         raise RuntimeError("[CRITICAL] No active WorkPart for drill_holes.")
-    bodies = list(work.Bodies)
-    if target_body_index < 0 or target_body_index >= len(bodies):
-        raise ValueError(
-            f"[CRITICAL] target_body_index={target_body_index} out of range (work has {len(bodies)} body/bodies)."
-        )
-    target_body = bodies[target_body_index]
+    tgt_spec = target_body if target_body is not None else target_body_index
+    resolved_target = nx_context.resolve_target_body(work, tgt_spec)
     hole_d = float(diameter)
     if hole_d <= 0.0:
         raise ValueError(f"[CRITICAL] Hole diameter must be > 0, got {hole_d}")
@@ -511,7 +545,7 @@ def drill_holes(
     drill_vec = _resolve_axis_vec(axis)
     centers = _expand_hole_centers(points=points, grid=grid, bolt_circle=bolt_circle, axis_vec=drill_vec)
 
-    bb = [float(x) for x in uf.ModlGeneral.AskBoundingBox(target_body.Tag)]
+    bb = [float(x) for x in uf.ModlGeneral.AskBoundingBox(resolved_target.Tag)]
     is_through = bool(through_all) or float(depth or 0.0) <= 0.0
 
     cb_diam = None
@@ -547,9 +581,9 @@ def drill_holes(
             cb_orig = _offset_point(pt, drill_vec, -1.0)
             tool_bodies.append(_create_cylinder_body(work, cb_orig, drill_vec, cb_diam, cb_depth + 1.0))
 
-    _apply_boolean_bodies(work, target_body, tool_bodies, "subtract")
-    focus_body = target_body if any(b.Tag == target_body.Tag for b in work.Bodies) else None
-    result = _verify_work_bodies(session, uf, work, focus_body=focus_body)
+    _apply_boolean_bodies(work, resolved_target, tool_bodies, "subtract")
+    focus_body = resolved_target if any(b.Tag == resolved_target.Tag for b in work.Bodies) else None
+    result = _verify_work_bodies(session, uf, work, focus_body=focus_body, verify_level=verify_level)
     result["hole_count"] = len(centers)
     result["hole_centers"] = [[round(c[0], 4), round(c[1], 4), round(c[2], 4)] for c in centers]
     result["through_all"] = is_through
@@ -636,7 +670,11 @@ def modify_features(
     expressions=None,
     boolean_op="unite",
     target_body_index=0,
+    target_body=None,
     tool_body_indices=None,
+    tool_bodies=None,
+    body_name=None,
+    verify_level="compact",
 ):
     """Semantic modification block: edge_chamfer, edge_blend, edit_expressions (with DoUpdate), or multi-body boolean."""
     nx_context.require_nx()
@@ -674,7 +712,7 @@ def modify_features(
             except Exception:
                 changes[k]["new_value"] = e.RightHandSide
 
-        res = _verify_work_bodies(session, uf, work)
+        res = _verify_work_bodies(session, uf, work, verify_level=verify_level)
         res["action"] = act
         res["expression_changes"] = changes
         return res
@@ -683,9 +721,8 @@ def modify_features(
     if act in ("edge_chamfer", "edge_blend"):
         if value_mm is None or float(value_mm) <= 0.0:
             raise ValueError(f"[CRITICAL] action='{act}' requires positive value_mm.")
-        if body_index < 0 or body_index >= len(bodies):
-            raise ValueError(f"[CRITICAL] body_index={body_index} out of range (work has {len(bodies)} body/bodies).")
-        body = bodies[body_index]
+        tgt_spec = target_body if target_body is not None else body_index
+        body = nx_context.resolve_target_body(work, tgt_spec)
         edges = _select_body_edges(
             uf, body, edge_selector=edge_selector, bbox_region=bbox_region, radius_range=radius_range
         )
@@ -719,26 +756,26 @@ def modify_features(
         finally:
             sc.Destroy()
 
-        res = _verify_work_bodies(session, uf, work, focus_body=body)
+        nx_context.tag_created_body(body, body_name)
+        res = _verify_work_bodies(session, uf, work, focus_body=body, verify_level=verify_level)
         res["action"] = act
         res["edge_selector"] = edge_selector
         res["selected_edge_count"] = len(edges)
         return res
 
     if act == "boolean":
-        if not tool_body_indices:
-            raise ValueError("[CRITICAL] action='boolean' requires non-empty tool_body_indices list.")
-        if target_body_index < 0 or target_body_index >= len(bodies):
-            raise ValueError(f"[CRITICAL] target_body_index={target_body_index} out of range.")
-        target = bodies[target_body_index]
-        tools = []
-        for idx in tool_body_indices:
-            if idx < 0 or idx >= len(bodies) or idx == target_body_index:
-                raise ValueError(f"[CRITICAL] Invalid tool_body_index={idx} (target={target_body_index}, total={len(bodies)}).")
-            tools.append(bodies[idx])
+        tools_spec = tool_bodies if tool_bodies is not None else tool_body_indices
+        if not tools_spec:
+            raise ValueError("[CRITICAL] action='boolean' requires non-empty tool_bodies / tool_body_indices list.")
+        tgt_spec = target_body if target_body is not None else target_body_index
+        target = nx_context.resolve_target_body(work, tgt_spec)
+        tools = [b for b in nx_context.resolve_target_bodies(work, tools_spec) if b.Tag != target.Tag]
+        if not tools:
+            raise ValueError("[CRITICAL] Tool bodies must differ from target body.")
         _apply_boolean_bodies(work, target, tools, boolean_op)
         focus = target if any(b.Tag == target.Tag for b in work.Bodies) else None
-        res = _verify_work_bodies(session, uf, work, focus_body=focus)
+        nx_context.tag_created_body(focus, body_name)
+        res = _verify_work_bodies(session, uf, work, focus_body=focus, verify_level=verify_level)
         res["action"] = act
         res["boolean_op"] = boolean_op
         return res

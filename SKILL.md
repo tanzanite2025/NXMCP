@@ -28,7 +28,7 @@ Never dump an entire multi-hundred-part assembly tree or inspect all bodies blin
    - Find spatial neighbors via `bbox_region=[xmin, ymin, zmin, xmax, ymax, zmax]`.
    - Always use the returned unambiguous **`occurrence_path`** (e.g. `SUB_NEAR/BOLT#2`) when duplicate standard parts exist.
 3. **L2 Local Inspection & Isolated View**:
-   - Call `nx_inspect_geometry(component_name=<occurrence_path>, target_component_name=..., include_faces=False)` first (`auto_load_fully=True` loads ONLY the target part via `LoadThisPartFully()`; AABB branch-and-bound prunes distant bodies automatically). Turn on `include_faces=True` only on the single targeted part.
+   - Call `nx_inspect_geometry(component_name=<occurrence_path>, target_component_name=..., include_faces=False)` first (`auto_load_fully=True` loads ONLY the target part via `LoadThisPartFully()`; AABB branch-and-bound prunes distant bodies automatically). Pass `include_features=True` (or `nx_get_session_state(include_features=True)`) to inspect Feature↔Expression↔Body lineage before L1 edits, or `include_drawings=True` to read 2D sheets, views, dimensions, and notes.
    - For freeform B-Surfaces, open sheet diagnostics, CNC min-radius checks, draft-angle undercut scanning, or exact volume/mass/centroid queries, call `nx_inspect_surface_quality(...)`.
    - In crowded assemblies, pass `isolate_components=[...]` to `nx_capture_view` so outer housings are temporarily hidden for visual inspection and cleanly restored afterward.
 4. **L3 Single-Part Write**: Switch `WorkPart` to the targeted single part, edit with `undo=True`, and save only that part via `nx_safe_save(save_work_only=True)`.
@@ -50,14 +50,15 @@ Never dump an entire multi-hundred-part assembly tree or inspect all bodies blin
 ---
 
 ## 4. Semantic High-Precision Building Blocks (Prefer Over Raw Scripting)
-Use these high-density semantic tools BEFORE writing raw `nx_exec_python` scripts — each executes atomically with Undo/Rollback and returns live verified dimensions:
-1. **`nx_create_primitive`**: Create `block`, `cylinder`, hollow `tube` (`outer_diameter` + `inner_diameter`), `cone`, or UF `revolve_profile` in 1 call, with optional `unite`/`subtract` and `coplanar_overlap_mm`.
-2. **`nx_extrude_profile`**: Extrude/cut closed `LINE/ARC/CIRCLE` segments (directly compatible with `nx_dxf_read_curves` output — never discretize arcs) on `XY/XZ/YZ`/custom planes with automatic `through_all`.
-3. **`nx_drill_holes`**: Batch-drill through/blind/counterbored holes from `points`, rectangular `grid`, or circular `bolt_circle` PCD patterns in 1 boolean.
-4. **`nx_modify_features`**: Semantic `edge_chamfer` / `edge_blend` using geometric selectors (`all_top_edges`, `all_bottom_edges`, `vertical_edges`, `circular_edges` + `radius_range`, `bbox_edges` — never guess Edge Tags), batch `edit_expressions` + `DoUpdate`, or multi-body `boolean`.
-5. **`nx_place_or_move_component`**: Add standard parts or translate & rotate components around an arbitrary `rotate_pivot`, optionally verifying `check_clearance_with` in the same call.
-6. **`nx_surface_and_shell_op`**: Unified freeform surface & process feature tool supporting `through_curves`, `swept`, `offset_surface`, `sew` (watertight sheet-to-solid with `TargetBodiesCollector`), `thicken`, `shell` (semantic face removal & inward/outward wall thickness), `draft` (taper angle along pull direction), and `mirror_body`.
-7. **`nx_export_cad`**: Safely export WorkPart bodies to `STEP` (AP203/AP214/AP242 with full B-Rep `MANIFOLD_SOLID_BREP` preservation), `Parasolid (.x_t)`, or `STL` (binary/ASCII) with overwrite/lock protection and non-empty verification.
+Use these high-density semantic tools (`verify_level="compact"` by default, supporting `body_name` tagging and `target_body="last_created"|<name>` addressing) BEFORE writing raw `nx_exec_python` scripts — each executes atomically with Undo/Rollback and returns live verified dimensions:
+1. **`nx_batch_ops`**: Execute an ordered sequence of `create_primitive` / `extrude_profile` / `drill_holes` / `modify_features` / `surface_and_shell_op` (`shell`, `draft`, `mirror_body`, `sew`, `thicken`, etc.) in **1 round-trip** under 1 atomic `UndoMark`.
+2. **`nx_create_primitive`**: Create `block`, `cylinder`, hollow `tube` (`outer_diameter` + `inner_diameter`), `cone`, or UF `revolve_profile` in 1 call, with optional `unite`/`subtract` and `coplanar_overlap_mm`.
+3. **`nx_extrude_profile`**: Extrude/cut closed `LINE/ARC/CIRCLE` segments (directly compatible with `nx_dxf_read_curves` output — never discretize arcs) on `XY/XZ/YZ`/custom planes with automatic `through_all`.
+4. **`nx_drill_holes`**: Batch-drill through/blind/counterbored holes from `points`, rectangular `grid`, or circular `bolt_circle` PCD patterns in 1 boolean.
+5. **`nx_modify_features`**: Semantic `edge_chamfer` / `edge_blend` using geometric selectors (`all_top_edges`, `all_bottom_edges`, `vertical_edges`, `circular_edges` + `radius_range`, `bbox_edges` — never guess Edge Tags), batch `edit_expressions` + `DoUpdate`, or multi-body `boolean`.
+6. **`nx_place_or_move_component`**: Add standard parts or translate & rotate components around an arbitrary `rotate_pivot`, optionally verifying `check_clearance_with` in the same call.
+7. **`nx_surface_and_shell_op`**: Unified freeform surface & process feature tool supporting `through_curves`, `swept`, `offset_surface`, `sew` (watertight sheet-to-solid with `TargetBodiesCollector`), `thicken`, `shell` (semantic face removal & inward/outward wall thickness), `draft` (taper angle along pull direction), and `mirror_body`.
+8. **`nx_export_cad`**: Safely export WorkPart bodies to `STEP` (AP203/AP214/AP242 B-Rep), `Parasolid (.x_t)`, or `STL` (binary/ASCII), or 2D Drafting sheets to `PDF`, `DXF`, or `DWG` with overwrite/lock protection.
 
 ---
 

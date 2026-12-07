@@ -233,3 +233,63 @@ def check_part_save_status(save_status):
             raise RuntimeError("[CRITICAL] NX failed to save part(s): " + "; ".join(details))
     finally:
         save_status.Dispose()
+
+
+def tag_created_body(body, body_name=None):
+    """Assign a stable logical name to a created/modified Body when body_name is provided."""
+    if body is not None and body_name:
+        cleaned = str(body_name).strip()
+        if cleaned:
+            body.SetName(cleaned)
+
+
+def resolve_target_body(work, target=0):
+    """Resolve a single WorkPart Body by index, exact Body.Name, or 'last_created'."""
+    if work is None:
+        raise RuntimeError("[CRITICAL] No active WorkPart to resolve target body.")
+    bodies = list(work.Bodies)
+    if not bodies:
+        raise RuntimeError(f"[CRITICAL] Part '{work.Leaf}' contains zero bodies.")
+    if target is None:
+        return bodies[0]
+    if isinstance(target, int) and not isinstance(target, bool):
+        if target < 0 or target >= len(bodies):
+            raise IndexError(f"[CRITICAL] body index {target} out of range [0, {len(bodies) - 1}] in '{work.Leaf}'.")
+        return bodies[target]
+
+    s = str(target).strip()
+    if not s:
+        return bodies[0]
+    if s.lower() == "last_created":
+        return bodies[-1]
+
+    s_low = s.lower()
+    matches = [b for b in bodies if (getattr(b, "Name", "") or "").strip().lower() == s_low]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise RuntimeError(f"[CRITICAL] Ambiguous body name '{s}' matched {len(matches)} bodies in '{work.Leaf}'.")
+
+    if s.lstrip("-").isdigit():
+        idx = int(s)
+        if 0 <= idx < len(bodies):
+            return bodies[idx]
+        raise IndexError(f"[CRITICAL] body index {idx} out of range [0, {len(bodies) - 1}] in '{work.Leaf}'.")
+
+    avail = [f"{i}:{(getattr(b, 'Name', '') or '<unnamed>')}" for i, b in enumerate(bodies[:15])]
+    raise RuntimeError(f"[CRITICAL] Target body '{s}' not found in '{work.Leaf}'. Available: {avail}")
+
+
+def resolve_target_bodies(work, targets=None):
+    """Resolve a list of Body indices/names/'last_created' in WorkPart (or all bodies if None)."""
+    bodies = list(work.Bodies)
+    if not bodies:
+        raise RuntimeError(f"[CRITICAL] Part '{work.Leaf}' contains zero bodies.")
+    if targets is None:
+        return bodies
+    if isinstance(targets, (int, str)):
+        targets = [targets]
+    out = [resolve_target_body(work, t) for t in targets]
+    if not out:
+        raise ValueError("[CRITICAL] target bodies list cannot be empty.")
+    return out

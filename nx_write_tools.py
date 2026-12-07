@@ -422,13 +422,16 @@ def export_cad(
     out_path,
     format="step",
     body_indices=None,
+    target_bodies=None,
     step_schema="AP214",
     stl_chordal_tol=0.05,
     stl_angular_tol=15.0,
     stl_binary=True,
+    sheet_names=None,
+    dxf_export_data="auto",
     allow_overwrite=False,
 ):
-    """Safely export active WorkPart geometry to STEP, Parasolid (.x_t), or STL with overwrite/lock protection."""
+    """Safely export active WorkPart geometry or 2D drawings to STEP, Parasolid (.x_t), STL, PDF, DXF, or DWG."""
     nx_context.require_nx()
     if not out_path:
         raise ValueError("[CRITICAL] export_cad requires non-empty 'out_path'.")
@@ -436,24 +439,20 @@ def export_cad(
     if work is None:
         raise RuntimeError("[CRITICAL] No active WorkPart to export.")
 
-    bodies = list(work.Bodies)
-    if body_indices is not None:
-        target_bodies = []
-        for raw_i in body_indices:
-            ii = int(raw_i)
-            if ii < 0 or ii >= len(bodies):
-                raise IndexError(f"[CRITICAL] body_index {ii} out of range [0, {len(bodies) - 1}] in '{work.Leaf}'.")
-            target_bodies.append(bodies[ii])
-        if not target_bodies:
-            raise ValueError("[CRITICAL] body_indices cannot be empty.")
-    else:
-        target_bodies = bodies
-    if not target_bodies:
-        raise RuntimeError(f"[CRITICAL] WorkPart '{work.Leaf}' contains zero bodies to export.")
-
     fmt = str(format or "step").strip().lower()
-    if fmt not in ("step", "parasolid", "stl"):
-        raise ValueError(f"[CRITICAL] Unsupported export format '{format}'. Use: step, parasolid, stl.")
+    if fmt not in ("step", "parasolid", "stl", "pdf", "dxf", "dwg"):
+        raise ValueError(f"[CRITICAL] Unsupported export format '{format}'. Use: step, parasolid, stl, pdf, dxf, dwg.")
+
+    target_body_objs = []
+    if fmt in ("step", "parasolid", "stl"):
+        body_spec = target_bodies if target_bodies is not None else body_indices
+        target_body_objs = nx_context.resolve_target_bodies(work, body_spec)
+    else:
+        body_spec = target_bodies if target_bodies is not None else body_indices
+        if body_spec is not None:
+            target_body_objs = nx_context.resolve_target_bodies(work, body_spec)
+        else:
+            target_body_objs = list(work.Bodies)
 
     abs_out = os.path.abspath(out_path)
     out_dir = os.path.dirname(abs_out)
@@ -479,9 +478,9 @@ def export_cad(
     tmp_dir = tempfile.mkdtemp(prefix="nxmcp_exp_")
     try:
         if fmt == "parasolid":
-            uf.Ps.ExportData([b.Tag for b in target_bodies], abs_out)
+            uf.Ps.ExportData([b.Tag for b in target_body_objs], abs_out)
         elif fmt == "stl":
-            solid_tags = [b.Tag for b in target_bodies if b.IsSolidBody]
+            solid_tags = [b.Tag for b in target_body_objs if b.IsSolidBody]
             if not solid_tags:
                 raise RuntimeError("[CRITICAL] STL export requires at least one solid body.")
             bin_tmp = abs_out if stl_binary else os.path.join(tmp_dir, "tmp_bin.stl")
@@ -521,6 +520,102 @@ def export_cad(
                         af.write("    endloop\n")
                         af.write("  endfacet\n")
                     af.write("endsolid nxmcp\n")
+        elif fmt == "pdf":
+            sheets = list(work.DrawingSheets)
+            if not sheets:
+                raise RuntimeError(f"[CRITICAL] WorkPart '{work.Leaf}' has no DrawingSheets to export as PDF.")
+            if sheet_names:
+                want = {str(n).strip().lower() for n in sheet_names}
+                selected_sheets = [sh for sh in sheets if (getattr(sh, "Name", "") or "").strip().lower() in want]
+                if not selected_sheets:
+                    avail = [getattr(sh, "Name", "") for sh in sheets]
+                    raise RuntimeError(f"[CRITICAL] sheet_names={sheet_names} matched 0 sheets. Available: {avail}")
+            else:
+                selected_sheets = sheets
+
+            pb = work.PlotManager.CreatePrintPdfbuilder()
+            try:
+                pb.SourceBuilder.SetSheets(selected_sheets)
+                pb.Filename = abs_out
+                pb.Action = NXOpen.PrintPDFBuilder.ActionOption.Native
+                pb.Commit()
+            finally:
+                pb.Destroy()
+        elif fmt in ("dxf", "dwg"):
+            sheets = list(work.DrawingSheets)
+            mode_key = str(dxf_export_data or "auto").strip().lower()
+            if mode_key == "auto":
+                use_drawing = len(sheets) > 0
+            elif mode_key == "drawing":
+                if not sheets:
+                    raise RuntimeError(f"[CRITICAL] dxf_export_data='drawing' but '{work.Leaf}' has no DrawingSheets.")
+                use_drawing = True
+            elif mode_key == "modeling":
+                use_drawing = False
+            else:
+                raise ValueError(f"[CRITICAL] Invalid dxf_export_data '{dxf_export_data}'. Use: auto, drawing, modeling.")
+
+            work_disk = nx_context.part_full_path(work)
+            use_existing_disk = bool(work_disk and os.path.isfile(work_disk) and not bool(getattr(work, "IsModified", False)))
+
+            if not use_existing_disk and not use_drawing:
+                # Stage 3D bodies cleanly via Parasolid -> temporary saved .prt without touching original part
+                if not target_body_objs:
+                    raise RuntimeError(f"[CRITICAL] WorkPart '{work.Leaf}' contains zero bodies for DXF/DWG modeling export.")
+                tmp_xt = os.path.join(tmp_dir, "_dxf_stage.x_t")
+                tmp_prt = os.path.join(tmp_dir, "_dxf_stage.prt")
+                uf.Ps.ExportData([b.Tag for b in target_body_objs], tmp_xt)
+                stage_part = session.Parts.NewBaseDisplay("_nxmcp_dxf_stage", NXOpen.BasePart.Units.Millimeters)
+                switched_display = True
+                uf.Ps.ImportData(tmp_xt)
+                st_sv = stage_part.SaveAs(tmp_prt)
+                nx_context.check_part_save_status(st_sv)
+                stage_part.Close(
+                    NXOpen.BasePart.CloseWholeTree.TrueValue,
+                    NXOpen.BasePart.CloseModified.CloseModified,
+                    None,
+                )
+                src_prt_for_dxf = tmp_prt
+                use_existing_disk = True
+            else:
+                src_prt_for_dxf = work_disk
+
+            dc = session.DexManager.CreateDxfdwgCreator()
+            try:
+                if use_existing_disk and src_prt_for_dxf:
+                    dc.ExportFrom = NXOpen.DxfdwgCreator.ExportFromOption.ExistingPart
+                    dc.InputFile = src_prt_for_dxf
+                else:
+                    if prev_disp != work:
+                        session.Parts.SetDisplay(work, False, False)
+                        switched_display = True
+                    dc.ExportFrom = NXOpen.DxfdwgCreator.ExportFromOption.DisplayPart
+
+                dc.OutputFileType = (
+                    NXOpen.DxfdwgCreator.OutputFileTypeOption.Dwg
+                    if fmt == "dwg"
+                    else NXOpen.DxfdwgCreator.OutputFileTypeOption.Dxf
+                )
+                if use_drawing:
+                    dc.ExportData = NXOpen.DxfdwgCreator.ExportDataOption.Drawing
+                    dc.ExportAs = NXOpen.DxfdwgCreator.ExportAsOption.Cgm
+                    dc.OutputTo = NXOpen.DxfdwgCreator.OutputToOption.Drafting
+                    if sheet_names:
+                        dc.DrawingList = ",".join(str(n).strip() for n in sheet_names)
+                    else:
+                        dc.DrawingList = ",".join(getattr(sh, "Name", "") for sh in sheets if getattr(sh, "Name", ""))
+                else:
+                    dc.ExportData = NXOpen.DxfdwgCreator.ExportDataOption.Modeling
+                    dc.ExportAs = NXOpen.DxfdwgCreator.ExportAsOption.Cgm
+                    dc.OutputTo = NXOpen.DxfdwgCreator.OutputToOption.Modeling
+
+                dc.LayerMask = "1-256"
+                dc.FileSaveFlag = False
+                dc.ProcessHoldFlag = True
+                dc.OutputFile = abs_out
+                dc.Commit()
+            finally:
+                dc.Destroy()
         else:
             schema_map = {
                 "AP203": NXOpen.StepCreator.ExportAsOption.Ap203,
@@ -532,11 +627,9 @@ def export_cad(
             if schema_key not in schema_map:
                 raise ValueError(f"[CRITICAL] Unsupported step_schema '{step_schema}'. Use: AP203, AP214, AP242, AP242ED2.")
 
-            # Stage selected bodies via Parasolid -> temporary saved .prt so NX external STEP translator
-            # sees unsaved in-memory edits cleanly without touching the user's open part on disk.
             tmp_xt = os.path.join(tmp_dir, "_step_stage.x_t")
             tmp_prt = os.path.join(tmp_dir, "_step_stage.prt")
-            uf.Ps.ExportData([b.Tag for b in target_bodies], tmp_xt)
+            uf.Ps.ExportData([b.Tag for b in target_body_objs], tmp_xt)
             stage_part = session.Parts.NewBaseDisplay("_nxmcp_step_stage", NXOpen.BasePart.Units.Millimeters)
             switched_display = True
             uf.Ps.ImportData(tmp_xt)
@@ -583,7 +676,7 @@ def export_cad(
         "format": fmt,
         "out_path": abs_out,
         "size_bytes": os.path.getsize(abs_out),
-        "exported_body_count": len(target_bodies),
+        "exported_body_count": len(target_body_objs),
         "work_part": work.Leaf,
         "backup_path": backup_path,
     }
