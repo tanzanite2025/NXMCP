@@ -187,6 +187,39 @@ def nx_inspect_geometry(
 
 
 @mcp.tool()
+def nx_inspect_surface_quality(
+    component_name: str = "",
+    part_leaf: str = "",
+    body_indices: list[int] | None = None,
+    edge_sample_count: int = 5,
+    pull_direction: list[float] | None = None,
+    g0_tol_mm: float = 0.01,
+    g1_tol_deg: float = 1.0,
+    density_kg_m3: float = 7850.0,
+    include_mass_props: bool = True,
+    max_issues: int = 30,
+) -> str:
+    """Deep L3 surface & physical audit: open/free boundary edges (why sew fails), cross-edge G0/G1 continuity & flipped normals, min curvature radius, self-intersection/spikes, draft-angle undercut scan, and 3D mass/volume/centroid."""
+    params = {
+        "component_name": component_name or None,
+        "part_leaf": part_leaf or None,
+        "body_indices": [int(i) for i in body_indices] if body_indices is not None else None,
+        "edge_sample_count": int(edge_sample_count),
+        "pull_direction": [float(x) for x in pull_direction] if pull_direction is not None else None,
+        "g0_tol_mm": float(g0_tol_mm),
+        "g1_tol_deg": float(g1_tol_deg),
+        "density_kg_m3": float(density_kg_m3),
+        "include_mass_props": bool(include_mass_props),
+        "max_issues": int(max_issues),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "inspect_surface_quality", "undo": False, "params": params}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
 def nx_capture_view(
     out_png_path: str,
     view_name: str = "Trimetric",
@@ -390,6 +423,34 @@ def nx_place_or_move_component(
 
 
 @mcp.tool()
+def nx_surface_and_shell_op(
+    operation: str,
+    params: dict | None = None,
+) -> str:
+    """High-density freeform surface & process feature tool supporting undoable modeling operations.
+
+    Supported operations:
+    - through_curves: params={sections: [{type: circle|arc|rect|line|polyline, ...}, ...], body_preference: solid|sheet, patch_type: multiple|single}
+    - swept: params={sections: [...], guides: [...], section_location: anywhere|ends_of_guides, interpolation: cubic|linear|blend}
+    - offset_surface: params={body_index: 0, face_selector: all|planar|bsurface|top_planar|..., offset_distance: 2.0, flip: False}
+    - sew: params={body_indices: [0, 1, ...], sew_type: solid|sheet, tolerance: 0.0254, expect_solid: True}
+    - thicken: params={body_index: 0, face_selector: all|bsurface|[idx...], first_offset: 2.0, second_offset: 0.0, boolean_op: create|unite|subtract}
+    - shell: params={body_index: 0, thickness: 2.0, remove_faces: top_planar|bottom_planar|largest_planar|none|[idx...], inward: True}
+    - draft: params={body_index: 0, angle_deg: 3.0, pull_direction: "Z", stationary_face_selector: bottom_planar, face_selector: vertical_planar}
+    - mirror_body: params={body_index: 0, plane: "XY"|"XZ"|"YZ"|{origin, normal}, plane_offset: 0.0, associative: True, unite: False}
+    """
+    payload = {
+        "operation": str(operation),
+        "params": dict(params or {}),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "surface_and_shell_op", "undo": True, "label": f"Surface {operation}", "params": payload}),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
 def nx_set_fine_display(part_leaf: str = "", shaded_tol: float = 0.02, adv_vis_tol: float = 0.02) -> str:
     """Tighten display facet chord tolerance and regenerate facets so circular profiles never look polygonal."""
     params = {
@@ -422,6 +483,35 @@ def nx_import_step_flat(
             {"action": "import_step_flat", "undo": True, "label": "Import STEP Flat", "params": params},
             timeout_sec=max(1.0, float(timeout_sec)),
         ),
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def nx_export_cad(
+    out_path: str,
+    format: str = "step",
+    body_indices: list[int] | None = None,
+    step_schema: str = "AP214",
+    stl_chordal_tol: float = 0.05,
+    stl_angular_tol: float = 15.0,
+    stl_binary: bool = True,
+    allow_overwrite: bool = False,
+) -> str:
+    """Safely export active NX WorkPart bodies to STEP (AP203/AP214/AP242), Parasolid (.x_t), or STL with overwrite/lock guard."""
+    params = {
+        "out_path": out_path,
+        "format": format,
+        "body_indices": [int(i) for i in body_indices] if body_indices is not None else None,
+        "step_schema": step_schema,
+        "stl_chordal_tol": float(stl_chordal_tol),
+        "stl_angular_tol": float(stl_angular_tol),
+        "stl_binary": bool(stl_binary),
+        "allow_overwrite": bool(allow_overwrite),
+    }
+    return json.dumps(
+        _send_bridge_request({"action": "export_cad", "undo": False, "params": params}),
         ensure_ascii=False,
         indent=2,
     )

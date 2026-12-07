@@ -50,6 +50,7 @@ def nxmcp_run_entry(arg_or_args):
         import nx_context
         import nx_precision_lib as nxp
         import nx_read_tools
+        import nx_surface_tools
         import nx_write_tools
         import safety_guard
 
@@ -80,15 +81,18 @@ def nxmcp_run_entry(arg_or_args):
             "session_state": lambda: nx_read_tools.get_session_state(session, uf, **params),
             "query_assembly": lambda: nx_read_tools.query_assembly(session, uf, **params),
             "inspect_geometry": lambda: nx_read_tools.inspect_geometry(session, uf, **params),
+            "inspect_surface_quality": lambda: nx_read_tools.inspect_surface_quality(session, uf, **params),
             "create_primitive": lambda: nx_building_blocks.create_primitive(session, uf, **params),
             "extrude_profile": lambda: nx_building_blocks.extrude_profile(session, uf, **params),
             "drill_holes": lambda: nx_building_blocks.drill_holes(session, uf, **params),
             "modify_features": lambda: nx_building_blocks.modify_features(session, uf, **params),
             "place_or_move_component": lambda: nx_building_blocks.place_or_move_component(session, uf, **params),
+            "surface_and_shell_op": lambda: nx_surface_tools.surface_and_shell_op(session, uf, **params),
             "capture_view": lambda: nx_write_tools.capture_view(session, uf, **params),
             "set_fine_display": lambda: nx_write_tools.set_fine_display(session, **params),
             "import_step_flat": lambda: nx_write_tools.import_step_flat(session, uf, **params),
             "safe_save": lambda: nx_write_tools.safe_save(session, **params),
+            "export_cad": lambda: nx_write_tools.export_cad(session, uf, **params),
             "list_backups": lambda: safety_guard.list_backups(**params),
             "restore_backup": lambda: safety_guard.restore_backup(session=session, **params),
             "preflight_rebuild": lambda: safety_guard.preflight_rebuild(session=session, **params),

@@ -1,5 +1,6 @@
 """Read-only L0/L1/L2 Siemens NX session, assembly funnel query, and precision geometry inspection tools."""
 from collections import Counter
+import math
 
 import nx_context
 
@@ -473,3 +474,421 @@ def inspect_geometry(
         }
 
     return report
+
+
+def _vec_dist(p1, p2):
+    dx = float(p1[0]) - float(p2[0])
+    dy = float(p1[1]) - float(p2[1])
+    dz = float(p1[2]) - float(p2[2])
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+def _vec_dot(a, b):
+    return float(a[0]) * float(b[0]) + float(a[1]) * float(b[1]) + float(a[2]) * float(b[2])
+
+
+def _normalize_vec(v):
+    norm = math.sqrt(float(v[0]) ** 2 + float(v[1]) ** 2 + float(v[2]) ** 2)
+    if norm <= 1e-12:
+        raise ValueError(f"[CRITICAL] Zero-length direction vector: {v}")
+    return [float(v[0]) / norm, float(v[1]) / norm, float(v[2]) / norm]
+
+
+def _sample_edge_points(uf, edge_obj, sample_count):
+    """Evaluate interior sample points along an edge using uf.Eval; falls back to chord linear interpolation."""
+    k = max(2, int(sample_count))
+    pts = []
+    ev = uf.Eval.Initialize(edge_obj.Tag)
+    limits = uf.Eval.AskLimits(ev)
+    t0, t1 = float(limits[0]), float(limits[1])
+    if abs(t1 - t0) > 1e-12:
+        for i in range(k):
+            # Avoid degenerate exact endpoints (0.10..0.90), always include exact 0.5 at odd k
+            frac = 0.5 if k == 1 else 0.10 + 0.80 * (float(i) / float(k - 1))
+            t = t0 + frac * (t1 - t0)
+            ev_res = uf.Eval.EvaluateUnitVectors(ev, t)
+            p = ev_res[0]
+            pts.append([float(p[0]), float(p[1]), float(p[2])])
+        return pts
+
+    v1, v2 = edge_obj.GetVertices()
+    for i in range(k):
+        frac = 0.10 + 0.80 * (float(i) / float(k - 1))
+        pts.append([
+            v1.X + frac * (v2.X - v1.X),
+            v1.Y + frac * (v2.Y - v1.Y),
+            v1.Z + frac * (v2.Z - v1.Z),
+        ])
+    return pts
+
+
+def _inspect_body_surface_quality(
+    uf,
+    body_idx,
+    body_obj,
+    btag,
+    edge_sample_count=5,
+    pull_vec=None,
+    g0_tol_mm=0.01,
+    g1_tol_deg=1.0,
+    density_kg_m3=7850.0,
+    include_mass_props=True,
+    max_issues=30,
+    max_edges=600,
+    max_faces=400,
+):
+    btype = uf.Modeling.AskBodyType(btag)
+    is_solid = (btype == NXOpen.UF.UFConstants.UF_MODL_SOLID_BODY)
+    faces = list(body_obj.GetFaces()) if hasattr(body_obj, "GetFaces") else []
+    edges = list(body_obj.GetEdges()) if hasattr(body_obj, "GetEdges") else []
+
+    lim_edges = max(1, int(max_edges))
+    lim_faces = max(1, int(max_faces))
+    lim_issues = max(1, int(max_issues))
+
+    open_edge_count = 0
+    non_manifold_edge_count = 0
+    open_edge_length_mm = 0.0
+    open_edges_sample = []
+    non_manifold_edges_sample = []
+
+    max_g0_gap_mm = 0.0
+    max_g1_angle_deg = 0.0
+    smooth_shared_edges = 0
+    kinked_shared_edges = 0
+    flipped_normal_edges = []
+    g0_g1_issues = []
+    eval_errors = []
+
+    for eidx, edge in enumerate(edges[:lim_edges]):
+        etag = edge.Tag
+        elen = float(edge.GetLength())
+        ef_tags = [int(t) for t in uf.Modeling.AskEdgeFaces(etag)]
+        nf = len(ef_tags)
+        if nf == 1:
+            open_edge_count += 1
+            open_edge_length_mm += elen
+            if len(open_edges_sample) < lim_issues:
+                v1, v2 = edge.GetVertices()
+                open_edges_sample.append({
+                    "edge_index": eidx,
+                    "edge_tag": int(etag),
+                    "length_mm": round(elen, 4),
+                    "start": [round(v1.X, 4), round(v1.Y, 4), round(v1.Z, 4)],
+                    "end": [round(v2.X, 4), round(v2.Y, 4), round(v2.Z, 4)],
+                    "face_tag": ef_tags[0],
+                })
+        elif nf > 2:
+            non_manifold_edge_count += 1
+            if len(non_manifold_edges_sample) < lim_issues:
+                non_manifold_edges_sample.append({
+                    "edge_index": eidx,
+                    "edge_tag": int(etag),
+                    "length_mm": round(elen, 4),
+                    "connected_face_count": nf,
+                })
+        elif nf == 2:
+            f1_tag, f2_tag = ef_tags[0], ef_tags[1]
+            edge_max_gap = 0.0
+            edge_max_kink = 0.0
+            edge_max_raw_angle = 0.0
+            edge_worst_pt = None
+            try:
+                sample_pts = _sample_edge_points(uf, edge, edge_sample_count)
+                for pt in sample_pts:
+                    uv1, _ = uf.Modeling.AskFaceParm(f1_tag, pt)
+                    uv2, _ = uf.Modeling.AskFaceParm(f2_tag, pt)
+                    pr1 = uf.Modeling.AskFaceProps(f1_tag, [float(uv1[0]), float(uv1[1])])
+                    pr2 = uf.Modeling.AskFaceProps(f2_tag, [float(uv2[0]), float(uv2[1])])
+                    gap = _vec_dist(pr1[0], pr2[0])
+                    n1 = pr1[5]
+                    n2 = pr2[5]
+                    dot = max(-1.0, min(1.0, _vec_dot(n1, n2)))
+                    raw_deg = math.degrees(math.acos(dot))
+                    kink_deg = math.degrees(math.acos(min(1.0, abs(dot))))
+                    if gap >= edge_max_gap:
+                        edge_max_gap = gap
+                        edge_worst_pt = pt
+                    if kink_deg > edge_max_kink:
+                        edge_max_kink = kink_deg
+                    if raw_deg > edge_max_raw_angle:
+                        edge_max_raw_angle = raw_deg
+            except Exception as ex:
+                if len(eval_errors) < lim_issues:
+                    eval_errors.append({"edge_index": eidx, "edge_tag": int(etag), "error": str(ex)})
+                continue
+
+            if edge_max_gap > max_g0_gap_mm:
+                max_g0_gap_mm = edge_max_gap
+            if edge_max_kink > max_g1_angle_deg:
+                max_g1_angle_deg = edge_max_kink
+
+            if edge_max_raw_angle > 90.0:
+                if len(flipped_normal_edges) < lim_issues:
+                    flipped_normal_edges.append({
+                        "edge_index": eidx,
+                        "edge_tag": int(etag),
+                        "raw_normal_angle_deg": round(edge_max_raw_angle, 3),
+                        "sample_point": [round(x, 4) for x in edge_worst_pt] if edge_worst_pt else None,
+                    })
+
+            if edge_max_gap <= float(g0_tol_mm) and edge_max_kink <= float(g1_tol_deg):
+                smooth_shared_edges += 1
+            else:
+                kinked_shared_edges += 1
+                if len(g0_g1_issues) < lim_issues:
+                    g0_g1_issues.append({
+                        "edge_index": eidx,
+                        "edge_tag": int(etag),
+                        "g0_gap_mm": round(edge_max_gap, 5),
+                        "g1_angle_deg": round(edge_max_kink, 3),
+                        "raw_normal_angle_deg": round(edge_max_raw_angle, 3),
+                        "sample_point": [round(x, 4) for x in edge_worst_pt] if edge_worst_pt else None,
+                    })
+
+    # Face diagnostics: curvature radii, self-intersections, spikes, draft angles
+    face_types = Counter()
+    min_curv_radius = None
+    min_curv_info = None
+    self_intersect_faces = []
+    spike_faces = []
+    bsurface_summary = []
+
+    undercut_faces = []
+    zero_draft_faces = []
+    positive_draft_count = 0
+    bottom_cap_count = 0
+    min_positive_draft_deg = None
+
+    for fidx, fc in enumerate(faces[:lim_faces]):
+        ftag = fc.Tag
+        fdata = uf.Modeling.AskFaceData(ftag)
+        ftype = int(fdata[0])
+        tname = FACE_TYPE_MAP.get(ftype, f"Type_{ftype}")
+        face_types[tname] += 1
+        uv_box = uf.Modeling.AskFaceUvMinmax(ftag)
+        uv_mid = [(float(uv_box[0]) + float(uv_box[1])) * 0.5, (float(uv_box[2]) + float(uv_box[3])) * 0.5]
+
+        si_status, si_pos = uf.Modeling.AskFaceSelfIntersect(ftag)
+        if int(si_status) != 0 and len(self_intersect_faces) < lim_issues:
+            self_intersect_faces.append({
+                "face_index": fidx,
+                "face_tag": int(ftag),
+                "face_type": tname,
+                "status": int(si_status),
+                "position": [round(float(x), 4) for x in si_pos],
+            })
+
+        if bool(uf.Modeling.AskFaceSpikes(ftag)) and len(spike_faces) < lim_issues:
+            spike_faces.append({"face_index": fidx, "face_tag": int(ftag), "face_type": tname})
+
+        if ftype != 22:  # non-planar
+            num_r, radii, pos_flat, _ = uf.Modeling.AskFaceMinRadii(ftag)
+            if int(num_r) > 0 and float(radii[0]) > 0.0:
+                r_val = float(radii[0])
+                r_pos = [round(float(pos_flat[0]), 4), round(float(pos_flat[1]), 4), round(float(pos_flat[2]), 4)]
+                if min_curv_radius is None or r_val < min_curv_radius:
+                    min_curv_radius = r_val
+                    min_curv_info = {
+                        "face_index": fidx,
+                        "face_tag": int(ftag),
+                        "face_type": tname,
+                        "min_radius_mm": round(r_val, 4),
+                        "position": r_pos,
+                    }
+                if ftype == 43 and len(bsurface_summary) < lim_issues:
+                    bsurface_summary.append({
+                        "face_index": fidx,
+                        "face_tag": int(ftag),
+                        "uv_minmax": [round(float(x), 5) for x in uv_box],
+                        "min_radius_mm": round(r_val, 4),
+                    })
+        if ftype == 43 and min_curv_info is None and len(bsurface_summary) < lim_issues:
+            bsurface_summary.append({
+                "face_index": fidx,
+                "face_tag": int(ftag),
+                "uv_minmax": [round(float(x), 5) for x in uv_box],
+                "min_radius_mm": None,
+            })
+
+        if pull_vec is not None:
+            pr = uf.Modeling.AskFaceProps(ftag, uv_mid)
+            n = pr[5]
+            dot_p = max(-1.0, min(1.0, _vec_dot(n, pull_vec)))
+            draft_deg = math.degrees(math.asin(dot_p))
+            if draft_deg < -89.9:
+                bottom_cap_count += 1
+            elif draft_deg < -0.05:
+                if len(undercut_faces) < lim_issues:
+                    undercut_faces.append({
+                        "face_index": fidx,
+                        "face_tag": int(ftag),
+                        "face_type": tname,
+                        "draft_angle_deg": round(draft_deg, 3),
+                        "center": [round(float(x), 4) for x in pr[0]],
+                    })
+            elif abs(draft_deg) <= 0.05:
+                if len(zero_draft_faces) < lim_issues:
+                    zero_draft_faces.append({
+                        "face_index": fidx,
+                        "face_tag": int(ftag),
+                        "face_type": tname,
+                        "draft_angle_deg": round(draft_deg, 3),
+                        "center": [round(float(x), 4) for x in pr[0]],
+                    })
+            else:
+                positive_draft_count += 1
+                if draft_deg < 89.9 and (min_positive_draft_deg is None or draft_deg < min_positive_draft_deg):
+                    min_positive_draft_deg = draft_deg
+
+    mass_props = None
+    if include_mass_props and is_solid:
+        acc = [0.99] + [0.0] * 10
+        mp, _ = uf.Modeling.AskMassProps3d([btag], 1, 1, 3, 1.0, 1, acc)
+        area_mm2 = float(mp[0]) * 100.0
+        vol_mm3 = float(mp[1]) * 1000.0
+        com_mm = [round(float(mp[3]) * 10.0, 4), round(float(mp[4]) * 10.0, 4), round(float(mp[5]) * 10.0, 4)]
+        mass_kg = vol_mm3 * 1e-9 * float(density_kg_m3)
+        mass_props = {
+            "volume_mm3": round(vol_mm3, 4),
+            "surface_area_mm2": round(area_mm2, 4),
+            "mass_kg": round(mass_kg, 6),
+            "density_kg_m3": float(density_kg_m3),
+            "centroid_mm": com_mm,
+        }
+
+    out = {
+        "index": body_idx,
+        "kind": "solid" if is_solid else f"sheet_or_{btype}",
+        "face_count": len(faces),
+        "edge_count": len(edges),
+        "faces_truncated": len(faces) > lim_faces,
+        "edges_truncated": len(edges) > lim_edges,
+        "face_types": dict(face_types),
+        "topology": {
+            "is_watertight": bool(is_solid and open_edge_count == 0 and non_manifold_edge_count == 0),
+            "open_edge_count": open_edge_count,
+            "open_edge_total_length_mm": round(open_edge_length_mm, 4),
+            "non_manifold_edge_count": non_manifold_edge_count,
+            "open_edges_sample": open_edges_sample,
+            "non_manifold_edges_sample": non_manifold_edges_sample,
+        },
+        "continuity": {
+            "max_g0_gap_mm": round(max_g0_gap_mm, 5),
+            "max_g1_angle_deg": round(max_g1_angle_deg, 3),
+            "smooth_shared_edges": smooth_shared_edges,
+            "kinked_shared_edges": kinked_shared_edges,
+            "flipped_normal_edge_count": len(flipped_normal_edges),
+            "flipped_normal_edges_sample": flipped_normal_edges,
+            "g0_g1_issues_sample": g0_g1_issues,
+            "sample_errors": eval_errors,
+        },
+        "surface_defects": {
+            "self_intersect_count": len(self_intersect_faces),
+            "self_intersect_faces": self_intersect_faces,
+            "spike_face_count": len(spike_faces),
+            "spike_faces": spike_faces,
+            "min_curvature_radius": min_curv_info,
+            "bsurface_sample": bsurface_summary,
+        },
+    }
+    if pull_vec is not None:
+        out["draft_analysis"] = {
+            "pull_direction": [round(x, 5) for x in pull_vec],
+            "positive_draft_face_count": positive_draft_count,
+            "bottom_cap_face_count": bottom_cap_count,
+            "zero_draft_vertical_count": len(zero_draft_faces),
+            "undercut_face_count": len(undercut_faces),
+            "min_side_draft_deg": round(min_positive_draft_deg, 3) if min_positive_draft_deg is not None else None,
+            "zero_draft_faces_sample": zero_draft_faces,
+            "undercut_faces_sample": undercut_faces,
+        }
+    if mass_props is not None:
+        out["mass_props"] = mass_props
+    return out
+
+
+def inspect_surface_quality(
+    session,
+    uf,
+    component_name=None,
+    part_leaf=None,
+    body_indices=None,
+    edge_sample_count=5,
+    pull_direction=None,
+    g0_tol_mm=0.01,
+    g1_tol_deg=1.0,
+    density_kg_m3=7850.0,
+    include_mass_props=True,
+    max_issues=30,
+    max_edges=600,
+    max_faces=400,
+    auto_load_fully=True,
+):
+    """Deep L3 surface quality, edge continuity (G0/G1), curvature/self-intersection, draft undercut, and 3D mass inspection."""
+    nx_context.require_nx()
+    target_name, body_items, owning_part, amb, lod = _get_target_bodies(
+        session, component_name=component_name, part_leaf=part_leaf, auto_load_fully=auto_load_fully
+    )
+    if not body_items:
+        raise RuntimeError(f"[CRITICAL] No bodies found in target '{target_name}' for surface inspection.")
+
+    if body_indices is not None:
+        selected = []
+        for idx in body_indices:
+            ii = int(idx)
+            if ii < 0 or ii >= len(body_items):
+                raise IndexError(f"[CRITICAL] body_index {ii} out of range [0, {len(body_items) - 1}] in '{target_name}'.")
+            selected.append((ii, body_items[ii][0], body_items[ii][1]))
+    else:
+        selected = [(idx, obj, tag) for idx, (obj, tag) in enumerate(body_items)]
+
+    pull_vec = _normalize_vec(pull_direction) if pull_direction is not None else None
+
+    reports = []
+    total_open_edges = 0
+    total_solids = 0
+    total_sheets = 0
+    total_vol = 0.0
+    total_mass = 0.0
+    for bidx, bobj, btag in selected:
+        rep = _inspect_body_surface_quality(
+            uf,
+            body_idx=bidx,
+            body_obj=bobj,
+            btag=btag,
+            edge_sample_count=edge_sample_count,
+            pull_vec=pull_vec,
+            g0_tol_mm=g0_tol_mm,
+            g1_tol_deg=g1_tol_deg,
+            density_kg_m3=density_kg_m3,
+            include_mass_props=include_mass_props,
+            max_issues=max_issues,
+            max_edges=max_edges,
+            max_faces=max_faces,
+        )
+        reports.append(rep)
+        total_open_edges += rep["topology"]["open_edge_count"]
+        if rep["kind"] == "solid":
+            total_solids += 1
+        else:
+            total_sheets += 1
+        if "mass_props" in rep:
+            total_vol += rep["mass_props"]["volume_mm3"]
+            total_mass += rep["mass_props"]["mass_kg"]
+
+    out = {
+        "target": target_name,
+        "owning_part": owning_part.Leaf,
+        "loaded_on_demand": bool(lod),
+        "inspected_body_count": len(reports),
+        "solid_count": total_solids,
+        "sheet_count": total_sheets,
+        "total_open_edge_count": total_open_edges,
+        "total_volume_mm3": round(total_vol, 4) if include_mass_props and total_solids > 0 else None,
+        "total_mass_kg": round(total_mass, 6) if include_mass_props and total_solids > 0 else None,
+        "bodies": reports,
+    }
+    if amb:
+        out["ambiguous_matches"] = amb
+    return out

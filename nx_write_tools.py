@@ -1,6 +1,7 @@
 """Controlled Siemens NX modeling, viewport isolation/capture, STEP flattening, and safe saving helpers."""
 import os
 import shutil
+import struct
 import tempfile
 
 import nx_context
@@ -412,4 +413,177 @@ def safe_save_as(part, out_prt_path, session=None, allow_overwrite=False, create
         "saved_as": abs_out,
         "backup_path": write_info["backup_path"],
         "manual_status": write_info.get("manual_status"),
+    }
+
+
+def export_cad(
+    session,
+    uf,
+    out_path,
+    format="step",
+    body_indices=None,
+    step_schema="AP214",
+    stl_chordal_tol=0.05,
+    stl_angular_tol=15.0,
+    stl_binary=True,
+    allow_overwrite=False,
+):
+    """Safely export active WorkPart geometry to STEP, Parasolid (.x_t), or STL with overwrite/lock protection."""
+    nx_context.require_nx()
+    if not out_path:
+        raise ValueError("[CRITICAL] export_cad requires non-empty 'out_path'.")
+    work = session.Parts.Work
+    if work is None:
+        raise RuntimeError("[CRITICAL] No active WorkPart to export.")
+
+    bodies = list(work.Bodies)
+    if body_indices is not None:
+        target_bodies = []
+        for raw_i in body_indices:
+            ii = int(raw_i)
+            if ii < 0 or ii >= len(bodies):
+                raise IndexError(f"[CRITICAL] body_index {ii} out of range [0, {len(bodies) - 1}] in '{work.Leaf}'.")
+            target_bodies.append(bodies[ii])
+        if not target_bodies:
+            raise ValueError("[CRITICAL] body_indices cannot be empty.")
+    else:
+        target_bodies = bodies
+    if not target_bodies:
+        raise RuntimeError(f"[CRITICAL] WorkPart '{work.Leaf}' contains zero bodies to export.")
+
+    fmt = str(format or "step").strip().lower()
+    if fmt not in ("step", "parasolid", "stl"):
+        raise ValueError(f"[CRITICAL] Unsupported export format '{format}'. Use: step, parasolid, stl.")
+
+    abs_out = os.path.abspath(out_path)
+    out_dir = os.path.dirname(abs_out)
+    lock_info = safety_guard.get_directory_lock(out_dir)
+    if lock_info["locked"] and not allow_overwrite:
+        raise RuntimeError(
+            f"[CRITICAL] Refusing to export into locked directory ({lock_info['lock_file']}). "
+            "Pass allow_overwrite=True or unlock folder first."
+        )
+
+    backup_path = None
+    if os.path.exists(abs_out):
+        if not allow_overwrite:
+            raise FileExistsError(
+                f"[CRITICAL] Target export file already exists: {abs_out}. Pass allow_overwrite=True intentionally."
+            )
+        backup_path = safety_guard.snapshot_backup(abs_out, tag="export")
+        os.remove(abs_out)
+    os.makedirs(out_dir, exist_ok=True)
+
+    prev_disp = session.Parts.Display
+    switched_display = False
+    tmp_dir = tempfile.mkdtemp(prefix="nxmcp_exp_")
+    try:
+        if fmt == "parasolid":
+            uf.Ps.ExportData([b.Tag for b in target_bodies], abs_out)
+        elif fmt == "stl":
+            solid_tags = [b.Tag for b in target_bodies if b.IsSolidBody]
+            if not solid_tags:
+                raise RuntimeError("[CRITICAL] STL export requires at least one solid body.")
+            bin_tmp = abs_out if stl_binary else os.path.join(tmp_dir, "tmp_bin.stl")
+            fp_bin = uf.Std.OpenBinaryStlFile(bin_tmp, False, "nxmcp_stl")
+            try:
+                for stag in solid_tags:
+                    n_err, _ = uf.Std.PutSolidInStlFile(
+                        fp_bin,
+                        0,
+                        stag,
+                        0.0,
+                        float(stl_angular_tol),
+                        float(stl_chordal_tol),
+                    )
+                    if int(n_err) > 0:
+                        raise RuntimeError(f"[CRITICAL] UFStd.PutSolidInStlFile reported {n_err} errors for tag {stag}.")
+            finally:
+                uf.Std.CloseStlFile(fp_bin)
+
+            if not stl_binary:
+                with open(bin_tmp, "rb") as bf:
+                    raw = bf.read()
+                if len(raw) < 84:
+                    raise RuntimeError(f"[CRITICAL] Binary STL buffer too small ({len(raw)} bytes).")
+                tri_count = struct.unpack("<I", raw[80:84])[0]
+                with open(abs_out, "w", encoding="utf-8") as af:
+                    af.write("solid nxmcp\n")
+                    off = 84
+                    for _ in range(tri_count):
+                        nx_v, ny_v, nz_v, x1, y1, z1, x2, y2, z2, x3, y3, z3 = struct.unpack_from("<12f", raw, off)
+                        off += 50
+                        af.write(f"  facet normal {nx_v:.6e} {ny_v:.6e} {nz_v:.6e}\n")
+                        af.write("    outer loop\n")
+                        af.write(f"      vertex {x1:.6e} {y1:.6e} {z1:.6e}\n")
+                        af.write(f"      vertex {x2:.6e} {y2:.6e} {z2:.6e}\n")
+                        af.write(f"      vertex {x3:.6e} {y3:.6e} {z3:.6e}\n")
+                        af.write("    endloop\n")
+                        af.write("  endfacet\n")
+                    af.write("endsolid nxmcp\n")
+        else:
+            schema_map = {
+                "AP203": NXOpen.StepCreator.ExportAsOption.Ap203,
+                "AP214": NXOpen.StepCreator.ExportAsOption.Ap214,
+                "AP242": NXOpen.StepCreator.ExportAsOption.Ap242,
+                "AP242ED2": NXOpen.StepCreator.ExportAsOption.Ap242ED2,
+            }
+            schema_key = str(step_schema or "AP214").strip().upper()
+            if schema_key not in schema_map:
+                raise ValueError(f"[CRITICAL] Unsupported step_schema '{step_schema}'. Use: AP203, AP214, AP242, AP242ED2.")
+
+            # Stage selected bodies via Parasolid -> temporary saved .prt so NX external STEP translator
+            # sees unsaved in-memory edits cleanly without touching the user's open part on disk.
+            tmp_xt = os.path.join(tmp_dir, "_step_stage.x_t")
+            tmp_prt = os.path.join(tmp_dir, "_step_stage.prt")
+            uf.Ps.ExportData([b.Tag for b in target_bodies], tmp_xt)
+            stage_part = session.Parts.NewBaseDisplay("_nxmcp_step_stage", NXOpen.BasePart.Units.Millimeters)
+            switched_display = True
+            uf.Ps.ImportData(tmp_xt)
+            st_sv = stage_part.SaveAs(tmp_prt)
+            nx_context.check_part_save_status(st_sv)
+            stage_part.Close(
+                NXOpen.BasePart.CloseWholeTree.TrueValue,
+                NXOpen.BasePart.CloseModified.CloseModified,
+                None,
+            )
+
+            sc = session.DexManager.CreateStepCreator()
+            try:
+                sc.ExportFrom = NXOpen.StepCreator.ExportFromOption.ExistingPart
+                sc.InputFile = tmp_prt
+                sc.ExportAs = schema_map[schema_key]
+                sc.LayerMask = "1-256"
+                sc.ObjectTypes.Solids = True
+                sc.ObjectTypes.Surfaces = True
+                sc.ObjectTypes.Curves = True
+                sc.FileSaveFlag = False
+                sc.ProcessHoldFlag = True
+                sc.ExportSelectionBlock.SelectionScope = NXOpen.ObjectSelector.Scope.EntirePart
+                sc.OutputFile = abs_out
+                sc.Commit()
+            finally:
+                sc.Destroy()
+
+            step_text = open(abs_out, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(abs_out) else ""
+            if "MANIFOLD_SOLID_BREP" not in step_text and "SHELL_BASED_SURFACE_MODEL" not in step_text:
+                raise RuntimeError(
+                    f"[CRITICAL] STEP export '{abs_out}' contains no solid/surface B-Rep entities."
+                )
+    finally:
+        if switched_display and prev_disp is not None:
+            session.Parts.SetDisplay(prev_disp, False, False)
+            session.Parts.SetWork(work)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if not os.path.isfile(abs_out) or os.path.getsize(abs_out) == 0:
+        raise RuntimeError(f"[CRITICAL] Export completed but output file missing or empty: {abs_out}")
+
+    return {
+        "format": fmt,
+        "out_path": abs_out,
+        "size_bytes": os.path.getsize(abs_out),
+        "exported_body_count": len(target_bodies),
+        "work_part": work.Leaf,
+        "backup_path": backup_path,
     }

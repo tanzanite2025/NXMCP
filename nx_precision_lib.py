@@ -5,6 +5,7 @@ New callers should prefer importing dxf_reader, nx_context, nx_read_tools, or nx
 import dxf_reader
 import nx_context
 import nx_read_tools
+import nx_surface_tools
 import nx_write_tools
 
 FACE_TYPE_MAP = nx_read_tools.FACE_TYPE_MAP
@@ -15,6 +16,8 @@ read_dxf_curves = dxf_reader.read_dxf_curves
 get_session_state = nx_read_tools.get_session_state
 query_assembly = nx_read_tools.query_assembly
 inspect_geometry = nx_read_tools.inspect_geometry
+inspect_surface_quality = nx_read_tools.inspect_surface_quality
+surface_and_shell_op = nx_surface_tools.surface_and_shell_op
 
 set_fine_display = nx_write_tools.set_fine_display
 capture_view = nx_write_tools.capture_view
@@ -22,5 +25,6 @@ import_step_flat = nx_write_tools.import_step_flat
 revolve_closed_profile_uf = nx_write_tools.revolve_closed_profile_uf
 safe_save = nx_write_tools.safe_save
 safe_save_as = nx_write_tools.safe_save_as
+export_cad = nx_write_tools.export_cad
 
 _collect_isolated_paths_and_keep_tags = nx_write_tools._collect_isolated_paths_and_keep_tags
