@@ -36,6 +36,8 @@ def _format_actionable_error(exc, tb_str):
         hint = "Call nx_lookup_api(query=...) to verify exact NXOpen/UF signatures on this NX version."
     elif "hand_edited_on_disk" in low or "locked directory" in low:
         hint = "Disk file is protected; inspect changes/backups first or explicitly pass allow_overwrite*."
+    elif "invalid object state" in low:
+        hint = "GUI viewport unavailable (headless run_journal cannot run ImageExportBuilder); use interactive NX window or nx_export_cad(format='pdf')."
 
     tb_lines = [ln for ln in tb_str.strip().splitlines() if ln.strip()]
     tail = "\n".join(tb_lines[-6:]) if len(tb_lines) > 6 else "\n".join(tb_lines)
@@ -71,6 +73,7 @@ def nxmcp_run_entry(arg_or_args):
     try:
         import nx_building_blocks
         import nx_context
+        import nx_drafting_tools
         import nx_precision_lib as nxp
         import nx_read_tools
         import nx_surface_tools
@@ -103,6 +106,8 @@ def nxmcp_run_entry(arg_or_args):
         action_table = {
             "session_state": lambda: nx_read_tools.get_session_state(session, uf, **params),
             "query_assembly": lambda: nx_read_tools.query_assembly(session, uf, **params),
+            "query_drawings": lambda: nx_read_tools.query_drawings(session, uf, **params),
+            "drafting_ops": lambda: nx_drafting_tools.drafting_ops(session, uf, **params),
             "inspect_geometry": lambda: nx_read_tools.inspect_geometry(session, uf, **params),
             "inspect_surface_quality": lambda: nx_read_tools.inspect_surface_quality(session, uf, **params),
             "create_primitive": lambda: nx_building_blocks.create_primitive(session, uf, **params),

@@ -388,7 +388,7 @@ def query_assembly(
     }
 
 
-def _get_target_bodies(session, component_name=None, part_leaf=None, auto_load_fully=True):
+def _resolve_target_part(session, component_name=None, part_leaf=None, auto_load_fully=True):
     work = session.Parts.Work
     disp = session.Parts.Display
     if work is None and disp is None:
@@ -397,12 +397,22 @@ def _get_target_bodies(session, component_name=None, part_leaf=None, auto_load_f
         comp, occ_path, ambiguous = nx_context.resolve_component_by_query(session, component_name)
         proto = comp.Prototype.OwningPart
         loaded_on_demand = nx_context.ensure_part_fully_loaded(proto, auto_load_fully=auto_load_fully)
-        items = [(obj, obj.Tag) for obj, _ in nx_context.iter_component_bodies(comp)]
-        return occ_path, items, proto, ambiguous, loaded_on_demand
+        return occ_path, proto, comp, ambiguous, loaded_on_demand
 
     target_part = nx_context.find_open_part_by_leaf(session, part_leaf) if part_leaf else (work or disp)
     loaded_on_demand = nx_context.ensure_part_fully_loaded(target_part, auto_load_fully=auto_load_fully)
-    return target_part.Leaf, [(b, b.Tag) for b in target_part.Bodies], target_part, [], loaded_on_demand
+    return target_part.Leaf, target_part, None, [], loaded_on_demand
+
+
+def _get_target_bodies(session, component_name=None, part_leaf=None, auto_load_fully=True):
+    target_name, part_obj, comp, ambiguous, loaded_on_demand = _resolve_target_part(
+        session, component_name=component_name, part_leaf=part_leaf, auto_load_fully=auto_load_fully
+    )
+    if comp is not None:
+        items = [(obj, obj.Tag) for obj, _ in nx_context.iter_component_bodies(comp)]
+    else:
+        items = [(b, b.Tag) for b in part_obj.Bodies]
+    return target_name, items, part_obj, ambiguous, loaded_on_demand
 
 
 def _inspect_single_target(
@@ -488,66 +498,353 @@ def _inspect_single_target(
     return out, all_aabbs
 
 
-def _collect_drawings_summary(part_obj, limit=80):
-    """Collect Drafting sheets, views, dimensions (size/text/tolerance), and notes from an NX part."""
-    if part_obj is None:
-        return {"sheet_count": 0, "sheets": [], "dimension_count": 0, "dimensions": [], "note_count": 0, "notes": []}
-
-    lim = max(1, int(limit))
-    sheets_out = []
+def _index_sheets_and_views(part_obj, uf=None):
+    """Build lightweight sheet/view catalog and lookup maps for annotation routing."""
     sheets = list(getattr(part_obj, "DrawingSheets", []))
-    for sh in sheets[:lim]:
-        views = [getattr(v, "Name", str(v)) for v in sh.GetDraftingViews()] if hasattr(sh, "GetDraftingViews") else []
-        sheets_out.append({
-            "name": getattr(sh, "Name", "") or "",
-            "height": round(float(getattr(sh, "Height", 0.0)), 4),
-            "length": round(float(getattr(sh, "Length", 0.0)), 4),
-            "unit": str(getattr(sh, "Unit", "")),
-            "projection_angle": str(getattr(sh, "ProjectionAngle", "")),
+    sheets_meta = []
+    view_tag_map = {}         # view.Tag -> (sheet_name, view_name)
+    sheet_view_tag_map = {}   # sh.View.Tag -> sheet_name
+    sheet_view_name_map = {}  # sh.View.Name.lower() -> sheet_name
+    note_tag_map = {}         # note.Tag -> (sheet_name, view_name or None)
+    view_borders = []         # [(sheet_name, view_name, [xmin, ymin, xmax, ymax])]
+
+    for sh in sheets:
+        sname = getattr(sh, "Name", "") or ""
+        scale_str = None
+        if hasattr(sh, "GetScale"):
+            num, den = sh.GetScale()
+            scale_str = f"{round(float(num), 4):g}:{round(float(den), 4):g}"
+
+        sh_view = getattr(sh, "View", None)
+        if sh_view is not None:
+            sheet_view_tag_map[sh_view.Tag] = sname
+            sv_name = getattr(sh_view, "Name", "") or sname
+            if sv_name:
+                sheet_view_name_map[sv_name.strip().lower()] = sname
+            if sname:
+                sheet_view_name_map[sname.strip().lower()] = sname
+
+        views_raw = list(sh.GetDraftingViews()) if hasattr(sh, "GetDraftingViews") else []
+        views_meta = []
+        for vw in views_raw:
+            vname = getattr(vw, "Name", "") or str(vw)
+            view_tag_map[vw.Tag] = (sname, vname)
+            v_info = {
+                "name": vname,
+                "type": type(vw).__name__,
+            }
+            if uf is not None and hasattr(uf, "Draw"):
+                _, v_scale = uf.Draw.AskViewScale(vw.Tag)
+                v_info["scale"] = round(float(v_scale), 4)
+                borders = uf.Draw.AskViewBorders(vw.Tag)
+                if borders and len(borders) >= 4:
+                    b_xy = [round(float(x), 3) for x in borders[:4]]
+                    v_info["borders_xy"] = b_xy
+                    view_borders.append((sname, vname, b_xy))
+                _, v_note_tags = uf.Draw.AskViewNotes(vw.Tag)
+                for ntag in v_note_tags or []:
+                    note_tag_map[int(ntag)] = (sname, vname)
+            views_meta.append(v_info)
+
+        raw_unit = getattr(sh, "Units", None)
+        if raw_unit is None:
+            raw_unit = getattr(sh, "Unit", "")
+        unit_str = str(raw_unit)
+        if "Millimeters" in unit_str or unit_str == "2":
+            unit_str = "Millimeters"
+        elif "Inches" in unit_str or unit_str == "1":
+            unit_str = "Inches"
+
+        raw_proj = str(getattr(sh, "ProjectionAngle", ""))
+        if "First" in raw_proj or raw_proj == "1":
+            proj_str = "FirstAngle"
+        elif "Third" in raw_proj or raw_proj == "2":
+            proj_str = "ThirdAngle"
+        else:
+            proj_str = raw_proj
+
+        sheets_meta.append({
+            "name": sname,
+            "height_mm": round(float(getattr(sh, "Height", 0.0)), 4),
+            "length_mm": round(float(getattr(sh, "Length", 0.0)), 4),
+            "scale": scale_str,
+            "unit": unit_str,
+            "projection_angle": proj_str,
             "is_out_of_date": bool(getattr(sh, "IsOutOfDate", False)),
-            "view_count": len(views),
-            "views": views[:40],
-        })
-
-    dims = list(getattr(part_obj, "Dimensions", []))
-    dims_out = []
-    for dim in dims[:lim]:
-        main_txt, dual_txt = ([], [])
-        if hasattr(dim, "GetDimensionText"):
-            res_t = dim.GetDimensionText()
-            if isinstance(res_t, (list, tuple)) and len(res_t) >= 2:
-                main_txt, dual_txt = list(res_t[0] or []), list(res_t[1] or [])
-        dims_out.append({
-            "journal_id": getattr(dim, "JournalIdentifier", "") or "",
-            "type": type(dim).__name__,
-            "computed_size": round(float(getattr(dim, "ComputedSize", 0.0)), 4),
-            "main_text": main_txt,
-            "dual_text": dual_txt,
-            "is_driving": bool(getattr(dim, "IsDriving", False)),
-            "is_approximate": bool(getattr(dim, "IsApproximate", False)),
-            "tolerance_type": str(getattr(dim, "ToleranceType", "")),
-        })
-
-    notes = list(getattr(part_obj, "Notes", []))
-    notes_out = []
-    for nt in notes[:lim]:
-        txt = list(nt.GetText()) if hasattr(nt, "GetText") else []
-        notes_out.append({
-            "journal_id": getattr(nt, "JournalIdentifier", "") or "",
-            "text": txt,
+            "view_count": len(views_meta),
+            "views": views_meta,
         })
 
     return {
-        "sheet_count": len(sheets),
-        "sheets_truncated": len(sheets) > lim,
+        "sheets": sheets_meta,
+        "view_tag_map": view_tag_map,
+        "sheet_view_tag_map": sheet_view_tag_map,
+        "sheet_view_name_map": sheet_view_name_map,
+        "note_tag_map": note_tag_map,
+        "view_borders": view_borders,
+    }
+
+
+def _resolve_annotation_location(ann, idx_data, uf=None):
+    """Map an Annotation (Dimension/Note) to (sheet_name, view_name_or_None, origin_xy)."""
+    tag_int = int(ann.Tag)
+    origin_xy = None
+    if hasattr(ann, "AnnotationOrigin"):
+        pt = ann.AnnotationOrigin
+        origin_xy = [round(float(pt.X), 3), round(float(pt.Y), 3)]
+
+    if tag_int in idx_data["note_tag_map"]:
+        sname, vname = idx_data["note_tag_map"][tag_int]
+        return sname, vname, origin_xy
+
+    n_assoc = int(getattr(ann, "NumberOfAssociativities", 0) or 0)
+    if n_assoc > 0 and hasattr(ann, "GetAssociativity"):
+        for a_idx in range(1, min(3, n_assoc) + 1):
+            a_obj = ann.GetAssociativity(a_idx)
+            obj_view = getattr(a_obj, "ObjectView", None)
+            if obj_view is not None:
+                vtag = obj_view.Tag
+                if vtag in idx_data["view_tag_map"]:
+                    sname, vname = idx_data["view_tag_map"][vtag]
+                    return sname, vname, origin_xy
+                if vtag in idx_data["sheet_view_tag_map"]:
+                    return idx_data["sheet_view_tag_map"][vtag], None, origin_xy
+
+    if hasattr(ann, "GetAssociativeOrigin"):
+        assoc, org_pt = ann.GetAssociativeOrigin()
+        if origin_xy is None and org_pt is not None:
+            origin_xy = [round(float(org_pt.X), 3), round(float(org_pt.Y), 3)]
+        assoc_view = getattr(assoc, "View", None)
+        if assoc_view is not None:
+            vtag = assoc_view.Tag
+            if vtag in idx_data["view_tag_map"]:
+                sname, vname = idx_data["view_tag_map"][vtag]
+                return sname, vname, origin_xy
+            if vtag in idx_data["sheet_view_tag_map"]:
+                return idx_data["sheet_view_tag_map"][vtag], None, origin_xy
+
+    if uf is not None and hasattr(uf, "View"):
+        status, dep_vname = uf.View.AskViewDependentStatus(ann.Tag)
+        if status != 0 and dep_vname:
+            dep_low = str(dep_vname).strip().lower()
+            for _, (sname, vname) in idx_data["view_tag_map"].items():
+                if vname.lower() == dep_low:
+                    return sname, vname, origin_xy
+            if dep_low in idx_data["sheet_view_name_map"]:
+                return idx_data["sheet_view_name_map"][dep_low], None, origin_xy
+
+    if origin_xy is not None:
+        ox, oy = origin_xy[0], origin_xy[1]
+        best = None
+        best_area = None
+        for sname, vname, bxy in idx_data["view_borders"]:
+            if bxy[0] <= ox <= bxy[2] and bxy[1] <= oy <= bxy[3]:
+                area = max(0.0, (bxy[2] - bxy[0]) * (bxy[3] - bxy[1]))
+                if best is None or area < best_area:
+                    best = (sname, vname)
+                    best_area = area
+        if best is not None:
+            return best[0], best[1], origin_xy
+
+    if len(idx_data["sheets"]) == 1:
+        return idx_data["sheets"][0]["name"], None, origin_xy
+    return None, None, origin_xy
+
+
+def _collect_drawings_summary(part_obj, limit=80, uf=None, summary_only=True):
+    """Collect L0 Drawing sheets & views summary without flooding context with every dimension."""
+    if part_obj is None:
+        return {"sheet_count": 0, "sheets": [], "dimension_count": 0, "note_count": 0}
+
+    lim = max(1, int(limit))
+    idx_data = _index_sheets_and_views(part_obj, uf=uf)
+    dims = list(getattr(part_obj, "Dimensions", []))
+    notes = list(getattr(part_obj, "Notes", []))
+    sheets_all = idx_data["sheets"]
+    sheets_out = sheets_all[:lim]
+    return {
+        "summary_only": True,
+        "sheet_count": len(sheets_all),
+        "sheets_truncated": len(sheets_all) > lim,
         "sheets": sheets_out,
         "dimension_count": len(dims),
-        "dimensions_truncated": len(dims) > lim,
-        "dimensions": dims_out,
         "note_count": len(notes),
-        "notes_truncated": len(notes) > lim,
-        "notes": notes_out,
+        "next_step_hint": (
+            "Call nx_query_drawings(summary_only=False, sheet_name=..., view_name=..., keyword=...) "
+            "to drill into specific dimensions or notes."
+        ),
     }
+
+
+def _format_dimension_entry(dim, sname, vname, origin_xy, verify_level):
+    main_txt, dual_txt = ([], [])
+    if hasattr(dim, "GetDimensionText"):
+        res_t = dim.GetDimensionText()
+        if isinstance(res_t, (list, tuple)) and len(res_t) >= 2:
+            main_txt, dual_txt = list(res_t[0] or []), list(res_t[1] or [])
+    comp_val = round(float(getattr(dim, "ComputedSize", 0.0)), 4)
+    tol_type = str(getattr(dim, "ToleranceType", ""))
+    is_drv = bool(getattr(dim, "IsDriving", False))
+    view_label = vname if vname else "sheet_level"
+    if verify_level == "compact":
+        entry = {
+            "sheet": sname,
+            "view": view_label,
+            "type": type(dim).__name__,
+            "computed_size": comp_val,
+            "text": main_txt,
+        }
+        if dual_txt:
+            entry["dual_text"] = dual_txt
+        if tol_type and tol_type != "0" and "none" not in tol_type.lower():
+            entry["tolerance_type"] = tol_type
+        if is_drv:
+            entry["is_driving"] = True
+        return entry, main_txt, dual_txt, comp_val
+    return {
+        "sheet": sname,
+        "view": view_label,
+        "journal_id": getattr(dim, "JournalIdentifier", "") or "",
+        "type": type(dim).__name__,
+        "computed_size": comp_val,
+        "main_text": main_txt,
+        "dual_text": dual_txt,
+        "is_driving": is_drv,
+        "is_approximate": bool(getattr(dim, "IsApproximate", False)),
+        "tolerance_type": tol_type,
+        "origin_xy": origin_xy,
+    }, main_txt, dual_txt, comp_val
+
+
+def query_drawings(
+    session,
+    uf,
+    component_name=None,
+    part_leaf=None,
+    summary_only=True,
+    sheet_name=None,
+    view_name=None,
+    keyword=None,
+    item_kind="all",
+    verify_level="compact",
+    limit=40,
+    auto_load_fully=True,
+):
+    """L0->L1 Drafting inspection funnel: return sheet/view catalog at L0, or filtered dimensions/notes at L1."""
+    nx_context.require_nx()
+    if item_kind not in ("all", "dimensions", "notes"):
+        raise ValueError(f"[CRITICAL] Invalid item_kind '{item_kind}'; expected 'all', 'dimensions', or 'notes'.")
+    if verify_level not in ("compact", "full"):
+        raise ValueError(f"[CRITICAL] Invalid verify_level '{verify_level}'; expected 'compact' or 'full'.")
+
+    target_name, part_obj, _, amb, lod = _resolve_target_part(
+        session, component_name=component_name, part_leaf=part_leaf, auto_load_fully=auto_load_fully
+    )
+    idx_data = _index_sheets_and_views(part_obj, uf=uf)
+    sheets_all = idx_data["sheets"]
+    sheet_names = [s["name"] for s in sheets_all]
+
+    if sheet_name:
+        sh_low = str(sheet_name).strip().lower()
+        if not any(sn.lower() == sh_low for sn in sheet_names):
+            raise RuntimeError(
+                f"[CRITICAL] Drawing sheet '{sheet_name}' not found in '{part_obj.Leaf}'. Available sheets: {sheet_names}"
+            )
+    else:
+        sh_low = None
+
+    if view_name:
+        vw_low = str(view_name).strip().lower()
+        cand_views = []
+        for s in sheets_all:
+            if sh_low is not None and s["name"].lower() != sh_low:
+                continue
+            cand_views.extend(v["name"] for v in s["views"])
+        if not any(vn.lower() == vw_low for vn in cand_views):
+            raise RuntimeError(
+                f"[CRITICAL] Drafting view '{view_name}' not found in '{part_obj.Leaf}'. Available views: {cand_views}"
+            )
+    else:
+        vw_low = None
+
+    dims = list(getattr(part_obj, "Dimensions", []))
+    notes = list(getattr(part_obj, "Notes", []))
+    lim = max(1, int(limit))
+
+    filtered_sheets = (
+        [s for s in sheets_all if s["name"].lower() == sh_low] if sh_low is not None else sheets_all
+    )
+    out = {
+        "target": target_name,
+        "owning_part": part_obj.Leaf,
+        "loaded_on_demand": bool(lod),
+        "summary_only": bool(summary_only),
+        "sheet_count": len(sheets_all),
+        "dimension_count": len(dims),
+        "note_count": len(notes),
+        "sheets": filtered_sheets[:lim],
+        "sheets_truncated": len(filtered_sheets) > lim,
+    }
+    if amb:
+        out["ambiguous_matches"] = amb
+
+    if summary_only:
+        out["next_step_hint"] = (
+            "Call nx_query_drawings(summary_only=False, sheet_name=..., view_name=..., keyword=...) to inspect details."
+        )
+        return out
+
+    kw_low = str(keyword).strip().lower() if keyword else None
+
+    if item_kind in ("all", "dimensions"):
+        matched_dims = []
+        for dim in dims:
+            sname, vname, origin_xy = _resolve_annotation_location(dim, idx_data, uf=uf)
+            if sh_low is not None and (sname or "").lower() != sh_low:
+                continue
+            if vw_low is not None and (vname or "").lower() != vw_low:
+                continue
+            entry, main_txt, dual_txt, comp_val = _format_dimension_entry(
+                dim, sname, vname, origin_xy, verify_level=verify_level
+            )
+            if kw_low is not None:
+                hay = " ".join(
+                    [str(x) for x in main_txt]
+                    + [str(x) for x in dual_txt]
+                    + [str(comp_val), type(dim).__name__, getattr(dim, "JournalIdentifier", "") or ""]
+                ).lower()
+                if kw_low not in hay:
+                    continue
+            matched_dims.append(entry)
+        out["dimensions_matched"] = len(matched_dims)
+        out["dimensions_truncated"] = len(matched_dims) > lim
+        out["dimensions"] = matched_dims[:lim]
+
+    if item_kind in ("all", "notes"):
+        matched_notes = []
+        for nt in notes:
+            sname, vname, origin_xy = _resolve_annotation_location(nt, idx_data, uf=uf)
+            if sh_low is not None and (sname or "").lower() != sh_low:
+                continue
+            if vw_low is not None and (vname or "").lower() != vw_low:
+                continue
+            txt = list(nt.GetText()) if hasattr(nt, "GetText") else []
+            jid = getattr(nt, "JournalIdentifier", "") or ""
+            if kw_low is not None:
+                hay = " ".join([str(x) for x in txt] + [jid]).lower()
+                if kw_low not in hay:
+                    continue
+            view_label = vname if vname else "sheet_level"
+            n_entry = {"sheet": sname, "view": view_label, "text": txt}
+            if verify_level == "full":
+                n_entry["journal_id"] = jid
+                n_entry["origin_xy"] = origin_xy
+            matched_notes.append(n_entry)
+        out["notes_matched"] = len(matched_notes)
+        out["notes_truncated"] = len(matched_notes) > lim
+        out["notes"] = matched_notes[:lim]
+
+    return out
 
 
 def inspect_geometry(
@@ -589,7 +886,9 @@ def inspect_geometry(
             part_a, feature_filter=feature_filter, limit=features_limit
         )
     if include_drawings and part_a is not None:
-        report["primary"]["drawings"] = _collect_drawings_summary(part_a, limit=drawings_limit)
+        report["primary"]["drawings"] = _collect_drawings_summary(
+            part_a, limit=drawings_limit, uf=uf, summary_only=True
+        )
 
     if target_component_name:
         name_b, items_b, part_b, amb_b, lod_b = _get_target_bodies(

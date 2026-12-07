@@ -7,6 +7,8 @@ description: >-
 
 # NXMCP Precision CAD Rules & Pitfall Playbook
 
+> **2D Drafting Tasks (On-Demand)**: For 2D drawing inspection, sheet/view setup, dimension checks, or PDF/DXF/DWG export, load [skills/nxmcp-drafting/SKILL.md](skills/nxmcp-drafting/SKILL.md) (or read MCP resource `nxmcp://playbooks/drafting`) instead of guessing drafting rules inline.
+
 ## 1. Decision Matrix: Incremental Edit vs. Whole-Model Rebuild (Strict L1 → L4)
 Never escalate to a heavier level than needed. Rebuilding an entire directory when a local edit suffices is strictly forbidden.
 

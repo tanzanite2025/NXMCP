@@ -103,18 +103,23 @@ def capture_view(
         if temp_blanked:
             session.DisplayManager.BlankObjects(temp_blanked)
 
-        wv = disp.ModelingViews.WorkView
-        if rendering_style:
+        wv = disp.Views.WorkView
+        is_model_view = isinstance(wv, NXOpen.ModelingView)
+        if rendering_style and is_model_view:
             style_enum = getattr(NXOpen.View.RenderingStyleType, rendering_style, None)
             if style_enum is None:
                 raise ValueError(f"[CRITICAL] Unknown rendering_style: {rendering_style}")
             wv.RenderingStyle = style_enum
 
-        if view_name:
+        if view_name and str(view_name).strip().lower() != "active":
+            if not is_model_view:
+                raise RuntimeError(
+                    f"[CRITICAL] Active viewport is a 2D Drawing Sheet view; pass view_name='Active' to capture sheet, or switch to Modeling before orienting 3D view '{view_name}'."
+                )
             canned = getattr(NXOpen.View.Canned, view_name, None)
             if canned is None:
                 raise ValueError(
-                    f"[CRITICAL] Unknown canned view '{view_name}'. Valid: Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric"
+                    f"[CRITICAL] Unknown canned view '{view_name}'. Valid: Active, Top, Front, Right, Left, Back, Bottom, Isometric, Trimetric"
                 )
             scale_adj = NXOpen.View.ScaleAdjustment.Fit if fit else NXOpen.View.ScaleAdjustment.Current
             wv.Orient(canned, scale_adj)
